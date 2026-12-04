@@ -2,15 +2,20 @@
 Cross-encoder neural reranking for search results.
 """
 
+import asyncio
 import calendar
 import logging
 import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+import numpy as np
+
+from ...config import DEFAULT_RECENCY_ALPHA
 from ..cross_encoder import RerankTimeoutError, _served_provider
+from ..decision_model import DecisionEngineFor, decision_engine
 from .decision_reranker import PROVIDER_NAME as DECISION_MODEL_RERANKER
-from .decision_reranker import DecisionModelReranker, rerank_shared_context
+from .decision_reranker import DecisionModelReranker, DecisionRerankOptions, rerank_options, rerank_shared_context
 from .types import MergedCandidate, ScoredResult
 
 logger = logging.getLogger(__name__)
@@ -34,7 +39,7 @@ UTC = timezone.utc
 # Multiplicative boost alphas for recency and temporal proximity.
 # Each signal contributes at most ±(alpha/2) relative adjustment to the base CE score,
 # so the max combined boost is (1 + alpha/2)^2 ≈ +21% and min is (1 - alpha/2)^2 ≈ -19%.
-_RECENCY_ALPHA: float = 0.2
+_RECENCY_ALPHA: float = DEFAULT_RECENCY_ALPHA  # HINDSIGHT_API_RECENCY_ALPHA overrides it per server
 _TEMPORAL_ALPHA: float = 0.2
 _PROOF_COUNT_ALPHA: float = 0.1  # Conservative: max ±5% for evidence strength
 
@@ -300,6 +305,7 @@ def apply_combined_scoring(
         sr.rrf_normalized = 0.0
 
         recency_boost = 1.0 + recency_alpha * (sr.recency - 0.5)
+        sr.recency_boost = recency_boost
         temporal_boost = 1.0 + temporal_alpha * (sr.temporal - 0.5)
         proof_count_boost = 1.0 + proof_count_alpha * (proof_norm - 0.5)
         sr.combined_score = sr.cross_encoder_score_normalized * recency_boost * temporal_boost * proof_count_boost
@@ -311,29 +317,44 @@ class CrossEncoderReranker:
     Neural reranking using a cross-encoder model.
 
     Configured via environment variables (see cross_encoder.py).
-    Default local model is cross-encoder/ms-marco-MiniLM-L-6-v2.
+    Default local model is hindsight-ai/hs-rerank-1.
     """
 
-    def __init__(self, cross_encoder=None):
+    def __init__(
+        self,
+        cross_encoder=None,
+        fallback: "CrossEncoderReranker | None" = None,
+        decision_engine_for: DecisionEngineFor | None = None,
+    ):
         """
         Initialize cross-encoder reranker.
 
         Args:
             cross_encoder: CrossEncoderModel instance. If None, creates one from
                           environment variables (defaults to local provider)
+            fallback: Ranks a recall this one fails to. Built from the environment when
+                cross_encoder is None: the configured reranker chain behind a decision model,
+                with HINDSIGHT_API_RECALL_DECISION_MODEL_FALLBACK on.
+            decision_engine_for: Which decision model an operation asks. Defaults to
+                decision_model.decision_engine. Used only when cross_encoder is omitted, so an
+                explicit encoder is unchanged. MemoryEngine passes the callable it was given.
         """
         if cross_encoder is None:
             from hindsight_api.config import get_config
             from hindsight_api.engine.cross_encoder import create_cross_encoder_from_env
 
-            # A decision model set up for recall replaces the configured reranker outright.
-            decision_model = get_config().decision_model_config("recall")
-            cross_encoder = (
-                DecisionModelReranker.from_config(decision_model)
-                if decision_model is not None
-                else create_cross_encoder_from_env()
-            )
+            # A decision model set up for recall replaces the configured reranker, which then
+            # only ranks the recalls the decision model fails, and only when asked to.
+            # Omitted means the shared engine, the same call as before anything was injected.
+            engine = (decision_engine_for or decision_engine)("recall")
+            if engine is None:
+                cross_encoder = create_cross_encoder_from_env()
+            else:
+                cross_encoder = DecisionModelReranker(engine)
+                if get_config().recall_decision_model_fallback:
+                    fallback = CrossEncoderReranker(create_cross_encoder_from_env())
         self.cross_encoder = cross_encoder
+        self.fallback = fallback
         self._initialized = False
 
     async def ensure_initialized(self):
@@ -370,7 +391,41 @@ class CrossEncoderReranker:
             ) from e
         self._initialized = True
 
-    async def rerank(self, query: str, candidates: list[MergedCandidate], now: datetime | None = None) -> RerankResult:
+    async def rerank(
+        self,
+        query: str,
+        candidates: list[MergedCandidate],
+        now: datetime | None = None,
+        prune: bool = False,
+        dedup: bool = False,
+        embeddings: asyncio.Task[dict[str, np.ndarray] | None] | None = None,
+    ) -> RerankResult:
+        """Rerank candidates; see _rerank. With a fallback, a failed rerank is ranked by it.
+
+        The fallback ranks from scratch: the pairs it is handed are built for its own model, and
+        the result names it as the provider, so recall applies the boosts its scores need.
+        """
+        try:
+            return await self._rerank(query, candidates, now=now, prune=prune, dedup=dedup, embeddings=embeddings)
+        except Exception as exc:
+            if self.fallback is None:
+                raise
+            logger.warning(
+                f"Reranking: {getattr(self.cross_encoder, 'provider_name', None)} failed ({exc!r}); "
+                f"ranking with the fallback reranker"
+            )
+            await self.fallback.ensure_initialized()
+            return await self.fallback.rerank(query, candidates, now=now)
+
+    async def _rerank(
+        self,
+        query: str,
+        candidates: list[MergedCandidate],
+        now: datetime | None,
+        prune: bool,
+        dedup: bool,
+        embeddings: asyncio.Task[dict[str, np.ndarray] | None] | None,
+    ) -> RerankResult:
         """
         Rerank candidates using cross-encoder scores.
 
@@ -379,6 +434,12 @@ class CrossEncoderReranker:
             candidates: Merged candidates from RRF
             now: When the question is asked (the recall's question date), told to a decision
                 model so it can weigh how recent each candidate is. Defaults to now.
+            prune: With a decision model, also drop the candidates it judges no help.
+            dedup: With a decision model, also drop a candidate repeating a better-ranked one.
+                Both are ignored by any other reranker, which only orders.
+            embeddings: For dedup, the read of the candidates' stored embeddings, started
+                by the caller so it runs alongside the ranking request (see DecisionRerankOptions). It is
+                cancelled here if dedup never needs it.
 
         Returns:
             Scored results sorted by cross-encoder score, and the provider that
@@ -397,7 +458,9 @@ class CrossEncoderReranker:
         # between them is information.
         shared_context = None
         pooled_context = None
-        if getattr(self.cross_encoder, "provider_name", None) == DECISION_MODEL_RERANKER:
+        is_decision_model = getattr(self.cross_encoder, "provider_name", None) == DECISION_MODEL_RERANKER
+        prune, dedup = prune and is_decision_model, dedup and is_decision_model
+        if is_decision_model:
             contexts = {c.retrieval.context for c in candidates if c.retrieval.context}
             pooled_context = next(iter(contexts)) if len(contexts) == 1 else None
             today = f"Current date: {(now or datetime.now(timezone.utc)).date().isoformat()}"
@@ -413,10 +476,12 @@ class CrossEncoderReranker:
             if retrieval.context and not pooled_context:
                 doc_text = f"{retrieval.context}: {doc_text}"
 
-            # Add formatted date information for temporal awareness
-            if retrieval.occurred_start:
-                occurred_start = retrieval.occurred_start
-
+            # Add formatted date information for temporal awareness. A decision model also
+            # gets the date a memory was stored when no event date was extracted: without
+            # one it cannot tell yesterday's memory from last year's, and ranked an undated
+            # "went to a pottery class" above the dated concert "yesterday" asked for.
+            occurred_start = retrieval.occurred_start or (retrieval.mentioned_at if is_decision_model else None)
+            if occurred_start:
                 # Format in two styles for better model understanding
                 # 1. ISO format: YYYY-MM-DD
                 date_iso = occurred_start.strftime("%Y-%m-%d")
@@ -437,6 +502,15 @@ class CrossEncoderReranker:
         unscored: set[int] = set()
         token = _served_provider.set(None)
         shared_context_token = rerank_shared_context.set(shared_context)
+        options_token = rerank_options.set(
+            DecisionRerankOptions(
+                prune=prune,
+                dedup=dedup,
+                fact_types=[c.retrieval.fact_type for c in candidates],
+                ids=[c.retrieval.id for c in candidates],
+                embeddings=embeddings if dedup else None,
+            )
+        )
         try:
             try:
                 # The model takes 2-tuples; `pairs` is built as two-element lists.
@@ -448,6 +522,9 @@ class CrossEncoderReranker:
             served_provider = _served_provider.get()
         finally:
             rerank_shared_context.reset(shared_context_token)
+            rerank_options.reset(options_token)
+            if embeddings is not None and not embeddings.done():
+                embeddings.cancel()
             _served_provider.reset(token)
         if served_provider is None:
             # Single-member encoders do not record one. Their provider_name is
@@ -508,7 +585,7 @@ class CrossEncoderReranker:
         # `candidates` arrives in RRF order, so appending preserves it for the tail.
         scored_results.extend(unscored_results)
 
-        if not self.cross_encoder.prunes_candidates:
+        if not (self.cross_encoder.prunes_candidates or prune or dedup):
             return RerankResult(results=scored_results, provider_name=served_provider)
 
         # This backend judges relevance rather than only ordering it, and marks a

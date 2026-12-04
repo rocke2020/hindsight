@@ -3,7 +3,7 @@
  *
  * Every harness adapter and the backfill CLI go through this one client: it configures the bank
  * (missions + git/chat retain strategies), retains memories, reflects, drains async operations, and
- * creates knowledge pages. Nothing here knows about opencode/claude-code/etc.
+ * creates pages. Nothing here knows about opencode/claude-code/etc.
  */
 import {
   type BankOverrides,
@@ -28,8 +28,41 @@ import type { RetainStamp } from "./retain-stamp";
 /** Sent on every request so the server can tell which integration is calling. */
 export const USER_AGENT = `hindsight-coding-agents/${PKG_VERSION}`;
 
-/** One node of GET /knowledge-base/tree. Only the fields this client reads. */
-export interface KnowledgeNode {
+/**
+ * The tree query every read here sends. Nothing in this client reads `is_stale`, and filling it
+ * costs the server a scan of each page's memories — 0.7 s at 100k observations, 7.5 s at 1M
+ * (#6258) — so `detail=basic` skips it. A server older than that parameter ignores it (an unknown
+ * query param is only reported in a response header) and returns the full tree, as before.
+ */
+const TREE = "/tree?detail=basic";
+
+/** What a capture did: made a new initiative page, or recorded an update on an existing one. */
+export interface CaptureInitiativeResult {
+  page_id: string;
+  action: "created" | "updated";
+  /** Set when an update was matched by title rather than by a page id the agent passed. */
+  note?: string;
+}
+
+/** A root folder by name, case-insensitive. */
+function findRootFolder(roots: PageNode[], name: string): PageNode | undefined {
+  const want = name.toLowerCase();
+  return roots.find((n) => n.kind === "folder" && (n.name ?? "").toLowerCase() === want);
+}
+
+/** The id of the first page named `name` (trimmed, case-insensitive) anywhere under `nodes`. */
+function findPageByName(nodes: PageNode[], name: string): string | undefined {
+  const want = name.trim().toLowerCase();
+  for (const n of nodes) {
+    if (n.kind === "page" && n.id && (n.name ?? "").trim().toLowerCase() === want) return n.id;
+    const hit = n.children?.length ? findPageByName(n.children, name) : undefined;
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+/** One node of GET /pages/tree. Only the fields this client reads. */
+export interface PageNode {
   id: string;
   kind: "folder" | "page";
   name: string;
@@ -38,7 +71,7 @@ export interface KnowledgeNode {
   /** The page's EFFECTIVE refresh policy, on servers new enough to report it (#3572). Absent
    *  everywhere else, which `seedPages()` reads as "unknown, leave it alone". */
   trigger?: CurrentPageTrigger;
-  children?: KnowledgeNode[];
+  children?: PageNode[];
 }
 
 /**
@@ -73,7 +106,7 @@ export type ObservationScopes =
  * gets a scope. Taking all of them, sorted, is the only rule that needs no arbitrary tie-break and
  * does not silently depend on the order the caller assembled its tags in.
  *
- * The empty scope is always first and always present, so the untagged observations that knowledge
+ * The empty scope is always first and always present, so the untagged observations that page
  * pages read (they match with `tags_match: "all"`) keep being written exactly as under `shared`.
  */
 export function resolveRetainScopes(
@@ -110,23 +143,33 @@ export interface ClientOpts {
    *  names no project (#4490). Must be a property of the bank and never of the calling session's
    *  cwd: see `bankProjectName` (#4146). */
   project?: string;
+  /** cfg.pageScope: the user's own scope sentence for every page query, "" for none, or undefined
+   *  for the built-in clause `project` picks (#6526). */
+  pageScope?: string;
   log?: (msg: string) => void;
   /** Cap on concurrent retain-related requests (drain op polls, deepen pools). Default 10. */
   maxParallelRetains?: number;
   /** Observation scoping for every retain this client sends. Default `DEFAULT_OBSERVATION_SCOPES`. */
   observationScopes?: ObservationScopes;
-  /** Pages one knowledge-page search returns. Default `DEFAULT_PAGE_SEARCH_LIMIT`. Lives on the
+  /** Pages one page search returns. Default `DEFAULT_PAGE_SEARCH_LIMIT`. Lives on the
    *  client so every caller — the hook's injection and the MCP tool — shares one value. */
   pageSearchLimit?: number;
   /** Recall-body overrides, merged key-by-key over `DEFAULT_RECALL_OPTIONS`. Passed through to
    *  the API as given (`types`, `max_tokens`, `budget`, …); `query` is never overridable. */
   recallOptions?: Record<string, unknown>;
+  /** Tags recall and reflect are narrowed to (config `recallTags`, placeholders already resolved).
+   *  Empty or absent reads the whole bank. */
+  recallTags?: string[];
+  recallTagsMatch?: TagsMatch;
   /** Re-read the bearer token from the LIVE config, for hosts that outlive their credential.
    *  `apiToken` alone is a construction-time snapshot: a long-lived host (dsh, Cline, Kilo, the
    *  MCP server, any persistent plugin) kept signing with it forever, so enabling auth or rotating
    *  the key mid-session 401'd every call until the host restarted (#3600). Consulted only on a
    *  401, so the happy path never touches the filesystem. See `core/host-client.ts`. */
   tokenProvider?: () => string | undefined;
+  /** Extra headers sent with every request (config `apiHeaders`, e.g. a Cloudflare Access service
+   *  token, #6651). The plugin's own `Authorization` wins over one set here when a token is set. */
+  headers?: Record<string, string>;
   /** How long one request may spend waiting out rate limits (HTTP 429) before it throws
    *  `RateLimitedError`. Default 0: a hook answers to its host's deadline and must fail fast.
    *  Background work that has nobody waiting on it (deepen) sets this, because a 429 it does not
@@ -134,6 +177,11 @@ export interface ClientOpts {
    *  on, dropping about a third of a repo's chats against a rate-limited Hindsight Cloud. */
   rateLimitPatienceMs?: number;
 }
+
+/** How a tag filter matches, as the recall/reflect API takes it. The `_strict` forms leave out
+ *  memories that carry no tags at all. */
+export const TAGS_MATCH_MODES = ["any", "all", "any_strict", "all_strict"] as const;
+export type TagsMatch = (typeof TAGS_MATCH_MODES)[number];
 
 export interface RetainOpts {
   timestamp?: string; // when the content occurred (temporal ranking)
@@ -176,19 +224,19 @@ export function retryAfterMs(header: string | null | undefined): number {
   return Number.isNaN(at) ? 0 : Math.max(0, at - Date.now());
 }
 
-/** Raised when the target server predates the knowledge-pages API surface. */
-export class KnowledgePagesUnavailableError extends Error {
-  readonly code = "knowledge_pages_unavailable";
+/** Raised when the target server predates the pages API surface. */
+export class PagesUnavailableError extends Error {
+  readonly code = "pages_unavailable";
   constructor() {
-    super("Hindsight server does not support knowledge pages");
-    this.name = "KnowledgePagesUnavailableError";
+    super("Hindsight server does not support pages");
+    this.name = "PagesUnavailableError";
   }
 }
 
 /**
- * Does this 404 mean the server has no knowledge-base API, rather than "that bank does not exist yet"?
+ * Does this 404 mean the server has no pages API, rather than "that bank does not exist yet"?
  *
- * The two are indistinguishable by status, and conflating them latched the knowledge-page capability
+ * The two are indistinguishable by status, and conflating them latched the page capability
  * off for the whole process on the FIRST session in a new bank — the bank is minted by the first
  * retain, so a session-start page read always precedes it (#4607).
  *
@@ -210,11 +258,54 @@ async function isEndpointMissing(r: Response): Promise<boolean> {
   } catch {
     // No JSON body at all (a proxy's HTML/plain-text 404, a bare gateway response). This used to
     // latch, but a reverse proxy answers exactly this while the backend restarts, and the latch
-    // never expires — knowledge pages stayed off for the life of the process (#5071). Only our
+    // never expires — pages stayed off for the life of the process (#5071). Only our
     // API's own JSON 404 is a verdict; anything else leaves the capability unknown, so the next
     // call asks again.
     return false;
   }
+}
+
+/**
+ * A `/pages` sub-path as the URL to request. `legacy` gives its pre-rename `/knowledge-base` twin,
+ * which a server from before the rename serves instead: there the page routes themselves sat
+ * under `/knowledge-base/pages`, while tree/folders/search/export/nodes sat directly below
+ * `/knowledge-base`. Remove in 2.x.
+ */
+function pagesPath(sub: string, legacy = false): string {
+  if (!legacy) return `/pages${sub}`;
+  return /^\/(tree|folders|search|export|nodes)\b/.test(sub)
+    ? `/knowledge-base${sub}`
+    : `/knowledge-base/pages${sub}`;
+}
+
+/** An initiative page's question before its scope clause: what `captureInitiative` writes, and what
+ *  `resyncInitiativeTriggers` recognises as ours to rewrite.
+ *
+ *  It asks for the plan as it stands NOW. It used to ask for "what is being built ... and its
+ *  current state", and a page re-planned mid-work then listed the dropped plan next to the new
+ *  one under its current state, because the creation marker states the opening plan for good
+ *  (#7007). */
+function initiativeQuery(title: string): string {
+  return (
+    `Summarize the "${title}" initiative as it stands now: what is being built or changed and ` +
+    `why, and its current state — drawn from the project's memory. Where the plan changed, ` +
+    `describe only the latest plan; mention an earlier plan only as history, saying what ` +
+    `replaced it.`
+  );
+}
+
+/** The question `initiativeQuery` wrote before #7007, still on pages captured then. Recognised so the
+ *  re-sync rewrites it to the current one instead of treating it as the user's own wording. */
+function legacyInitiativeQuery(title: string): string {
+  return (
+    `Summarize the "${title}" initiative: what is being built or changed and why, ` +
+    `and its current state — drawn from the project's memory.`
+  );
+}
+
+/** Every page under `nodes`, at any depth. */
+function pagesUnder(nodes: PageNode[]): PageNode[] {
+  return nodes.flatMap((n) => [...(n.kind === "page" ? [n] : []), ...pagesUnder(n.children ?? [])]);
 }
 
 const TERMINAL = new Set(["completed", "failed", "cancelled", "error"]);
@@ -253,8 +344,8 @@ export class ReflectError extends Error {
 }
 
 export const DEFAULT_MAX_PARALLEL_RETAINS = 10;
-/** Knowledge pages returned by one search — the hook's injection and the agent-facing
- *  `hindsight_search_knowledge_pages` tool both get this, so tuning it moves both.
+/** Pages returned by one search — the hook's injection and the agent-facing
+ *  `hindsight_search_pages` tool both get this, so tuning it moves both.
  *
  *  Ten, not three. Three was set when the page roster was injected wholesale and search was a
  *  rarely-used fallback; search is now the way in, and a repo's pages are narrow by design, so the
@@ -314,7 +405,7 @@ const RATE_LIMIT_BACKOFF_MS = 1000;
  * a bare "timestamp" beside a page tells the model nothing about whether it is looking at something
  * current.
  *
- * Applied inside `getPage`, not by the read tool: it used to live in knowledge-tools, which left
+ * Applied inside `getPage`, not by the read tool: it used to live in page-tools, which left
  * `getPage` itself returning both copies to any other caller (#4836).
  */
 function shapePage(page: unknown): unknown {
@@ -333,24 +424,67 @@ function shapePage(page: unknown): unknown {
 /** Undici's cross-version handle on the dispatcher Node's global `fetch` uses. */
 const GLOBAL_DISPATCHER = Symbol.for("undici.globalDispatcher.1");
 
+/** The longest a connection may take to open. A live server, even over a relayed VPN, accepts well
+ *  inside this; past it nothing is listening. undici's own default is 10s. */
+const CONNECT_TIMEOUT_MS = 5_000;
+/** Connect-capped siblings of the global Agent, one per whole second up to CONNECT_TIMEOUT_MS
+ *  (so at most five), rebuilt if the global dispatcher changes. */
+let connectCapped: { base: unknown; bySecond: Map<number, unknown> } | undefined;
+
+/** The server never answered: refused, unreachable, unresolvable, or past our deadline — as
+ *  opposed to an answer that was an error. fetch() reports the transport failure as `TypeError:
+ *  fetch failed`, the reason in `cause.code`. */
+export function isNoAnswerError(e: unknown): boolean {
+  if (!(e instanceof Error)) return false;
+  if (e.name === "TimeoutError" || e.name === "AbortError") return true;
+  const code = (e.cause as { code?: string } | undefined)?.code ?? "";
+  return /^(ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|UND_ERR_)/.test(
+    code
+  );
+}
+
 /**
  * The global dispatcher with undici's own header/body timeouts switched off, for a request that
  * already carries an AbortSignal deadline — or undefined where there is nothing to wrap.
  *
  * Node's fetch applies a 300s `headersTimeout` below our signal, so a reflect configured above
  * 300s (`reflectToolTimeoutMs` defaults to 330s, past the server's own reflect wall) died with
- * UND_ERR_HEADERS_TIMEOUT before the server could answer (#5504). Composing over the CURRENT
- * global dispatcher, instead of building a new undici `Agent`, needs no `undici` dependency (the
- * bundled one is not importable) and keeps any proxy dispatcher the host installed. Hosts whose
- * fetch is not undici's (Bun, DSH's own) have no such dispatcher and ignore the option.
+ * UND_ERR_HEADERS_TIMEOUT before the server could answer (#5504). A plain global `Agent` gets a
+ * sibling from its own class (no `undici` dependency: the bundled one is not importable) that also
+ * caps the connect wait; anything else, such as a proxy dispatcher the host installed, is composed
+ * over and kept. Hosts whose
+ * fetch is not undici's have no such dispatcher and ignore the option — which is why this alone left
+ * Bun hosts (opencode) cut off at 300s: Bun has its own idle timeout, switched off in
+ * `fetchWithAuth` (#6431).
  */
-function signalOnlyDispatcher(): unknown {
+function signalOnlyDispatcher(timeoutMs = CONNECT_TIMEOUT_MS): unknown {
   // Node loads undici — which installs the global dispatcher — lazily. Touching the `Headers`
   // global loads it; touching `fetch` does not (it is a wrapper until first called).
   void globalThis.Headers;
   const d = (globalThis as Record<symbol, unknown>)[GLOBAL_DISPATCHER] as
-    | { compose?: (interceptor: unknown) => unknown }
+    | { compose?: (interceptor: unknown) => unknown; constructor?: unknown }
     | undefined;
+  // A plain Agent (no proxy installed): a sibling built from the same class, which also caps the
+  // CONNECT wait at the request's own deadline. Aborting a fetch does not end the connect attempt
+  // under it, so on a host that drops packets undici's 10s connect timeout kept every hook process
+  // alive long after its own deadline, and its answer, had passed (#6553).
+  // ponytail: a host's own custom Agent loses its options (e.g. a private CA) for our requests;
+  // read them off the instance if one ever needs them.
+  if (typeof d?.constructor === "function" && d.constructor.name === "Agent") {
+    if (connectCapped?.base !== d) connectCapped = { base: d, bySecond: new Map() };
+    const seconds = Math.min(CONNECT_TIMEOUT_MS / 1000, Math.max(1, Math.ceil(timeoutMs / 1000)));
+    let agent = connectCapped.bySecond.get(seconds);
+    if (!agent) {
+      const AgentClass = d.constructor as new (opts: Record<string, unknown>) => unknown;
+      agent = new AgentClass({
+        connect: { timeout: seconds * 1000 },
+        headersTimeout: 0,
+        bodyTimeout: 0,
+      });
+      connectCapped.bySecond.set(seconds, agent);
+    }
+    return agent;
+  }
   if (typeof d?.compose !== "function") return undefined; // Node 18's undici predates compose()
   type Dispatch = (opts: Record<string, unknown>, handler: unknown) => boolean;
   return d.compose(
@@ -365,11 +499,13 @@ export class HindsightClient {
    *  diverge exactly when #3600 bites, which is why `hindsight_diagnose` reports both. */
   private token: string | undefined;
   private readonly tokenProvider?: () => string | undefined;
+  private readonly extraHeaders: Record<string, string>;
   readonly bank: string;
   readonly project?: string;
+  private readonly pageScope?: string;
   readonly opIds: string[] = []; // async operation ids collected by retain(), for drain()
   /** Tri-state capability probe: unknown until the first page request, then cached. */
-  knowledgePagesSupported: boolean | undefined;
+  pagesSupported: boolean | undefined;
   /** Tri-state capability probe: unknown until the first append-mode retain, then cached. */
   private idempotentRetain: boolean | undefined;
   private readonly log: (msg: string) => void;
@@ -377,14 +513,18 @@ export class HindsightClient {
   readonly observationScopes: ObservationScopes;
   readonly pageSearchLimit: number;
   readonly recallOptions: Record<string, unknown>;
+  /** The tag filter recall and reflect send: `{}` when no recallTags are configured. */
+  private readonly tagFilter: { tags?: string[]; tags_match?: TagsMatch };
   private readonly rateLimitPatienceMs: number;
 
   constructor(o: ClientOpts) {
     this.apiUrl = o.apiUrl.replace(/\/$/, "");
     this.token = o.apiToken;
     this.tokenProvider = o.tokenProvider;
+    this.extraHeaders = o.headers ?? {};
     this.bank = o.bank;
     this.project = o.project;
+    this.pageScope = o.pageScope;
     this.log = o.log ?? (() => {});
     this.maxParallelRetains = o.maxParallelRetains || DEFAULT_MAX_PARALLEL_RETAINS;
     this.observationScopes = o.observationScopes ?? DEFAULT_OBSERVATION_SCOPES;
@@ -393,6 +533,9 @@ export class HindsightClient {
     // module-level object, and handing every client the same reference makes one caller's
     // mutation everyone's.
     this.recallOptions = { ...DEFAULT_RECALL_OPTIONS, ...o.recallOptions };
+    this.tagFilter = o.recallTags?.length
+      ? { tags: o.recallTags, tags_match: o.recallTagsMatch ?? "any" }
+      : {};
     this.rateLimitPatienceMs = o.rateLimitPatienceMs ?? 0;
   }
 
@@ -408,8 +551,14 @@ export class HindsightClient {
       "Content-Type": "application/json",
       "Accept-Encoding": "identity",
       "User-Agent": USER_AGENT,
+      ...this.extraHeaders,
     };
-    if (this.token) h["Authorization"] = `Bearer ${this.token}`;
+    if (this.token) {
+      // Header names are case-insensitive: a configured `authorization` would otherwise travel
+      // alongside ours and reach the server as one comma-joined value.
+      for (const k of Object.keys(h)) if (k.toLowerCase() === "authorization") delete h[k];
+      h["Authorization"] = `Bearer ${this.token}`;
+    }
     return h;
   }
 
@@ -440,11 +589,26 @@ export class HindsightClient {
    * free even for retain. The retry shares the caller's `signal`, deliberately: one deadline still
    * bounds the whole call.
    */
-  private async fetchWithAuth(url: string, init: RequestInit): Promise<Response> {
+  private async fetchWithAuth(
+    url: string,
+    init: RequestInit,
+    timeoutMs?: number
+  ): Promise<Response> {
     // Only a request with its own deadline drops undici's timeouts; the drain poll has none.
-    const dispatcher = init.signal ? signalOnlyDispatcher() : undefined;
+    const dispatcher = init.signal ? signalOnlyDispatcher(timeoutMs) : undefined;
+    // Bun has its own 300s socket-idle timeout below fetch, and ignores the undici dispatcher, so
+    // a reflect configured above 300s still died there under opencode (#6431). A request with an
+    // AbortSignal already has the caller's deadline, so disable that lower timeout just as the
+    // dispatcher does for undici; the signal still aborts on time. `timeout` is a Bun RequestInit
+    // extension; other runtimes ignore the extra field.
+    const bunTimeout = init.signal && "Bun" in globalThis ? { timeout: false as const } : {};
     const send = () =>
-      fetch(url, { ...init, headers: this.headers(), ...(dispatcher ? { dispatcher } : {}) });
+      fetch(url, {
+        ...init,
+        headers: this.headers(),
+        ...bunTimeout,
+        ...(dispatcher ? { dispatcher } : {}),
+      } as RequestInit);
     const r = await send();
     if (r.status !== 401 || !this.refreshToken()) return r;
     return send();
@@ -476,11 +640,15 @@ export class HindsightClient {
     const payload = body ? JSON.stringify(body) : undefined;
     let r: Response;
     for (let attempt = 0, waited = 0; ; attempt++) {
-      r = await this.fetchWithAuth(url, {
-        method,
-        body: payload,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      r = await this.fetchWithAuth(
+        url,
+        {
+          method,
+          body: payload,
+          signal: AbortSignal.timeout(timeoutMs),
+        },
+        timeoutMs
+      );
       if (r.status !== 429 || tolerate.includes(429)) break;
       const asked = retryAfterMs(r.headers.get("retry-after"));
       const backoff = Math.min(RETRY_AFTER_CEILING_MS, RATE_LIMIT_BACKOFF_MS * 2 ** attempt);
@@ -492,7 +660,9 @@ export class HindsightClient {
     }
     if (!r.ok && r.status !== 404 && !tolerate.includes(r.status))
       throw new Error(
-        `${method} ${url} -> ${r.status} ${await r.text()}${this.authHint(r.status)}`
+        // Query dropped: an encoded search query filled the 200-char error cap and pushed the
+        // status and the server's reason out of the tool error (#6341).
+        `${method} ${url.split("?")[0]} -> ${r.status} ${await r.text()}${this.authHint(r.status)}`
       );
     return r;
   }
@@ -592,23 +762,35 @@ export class HindsightClient {
    */
   async listDocumentIds(
     tag: string,
-    tagsMatch: "all" | "all_strict" = "all"
+    tagsMatch: "all" | "all_strict" = "all",
+    timeoutMs?: number
   ): Promise<Set<string>> {
     const ids = new Set<string>();
     const limit = 500;
+    // Follow `next_cursor` when the server hands one out: stepping `offset` made it re-sort every
+    // document before each page and re-count the bank on every request (#7184). A server older
+    // than the cursor ignores the param and sends none, so the walk falls back to `offset`.
+    let cursor: string | undefined;
     for (let offset = 0; ; offset += limit) {
-      const q = `?tags=${encodeURIComponent(tag)}&tags_match=${tagsMatch}&limit=${limit}&offset=${offset}`;
-      const r = await this.req("GET", this.bankUrl(`/documents${q}`));
+      const page = cursor ? `cursor=${encodeURIComponent(cursor)}` : `offset=${offset}`;
+      const q = `?tags=${encodeURIComponent(tag)}&tags_match=${tagsMatch}&limit=${limit}&${page}`;
+      const r = await this.req("GET", this.bankUrl(`/documents${q}`), undefined, [], timeoutMs);
       let items: { id?: string }[] = [];
       let total = 0;
       try {
-        const j = (await r.json()) as { items?: { id?: string }[]; total?: number };
+        const j = (await r.json()) as {
+          items?: { id?: string }[];
+          total?: number;
+          next_cursor?: string | null;
+        };
         items = j.items || [];
         total = j.total ?? 0;
+        cursor = j.next_cursor ?? undefined;
       } catch {
         break;
       }
       for (const it of items) if (it.id) ids.add(it.id);
+      if (cursor) continue;
       if (items.length < limit || ids.size >= total) break; // last page reached
     }
     return ids;
@@ -643,7 +825,7 @@ export class HindsightClient {
   }
 
   /** Configure the bank: POST the coding bank manifest to /import (missions, retain strategies,
-   *  entity labels), then seed knowledge pages when the server supports them. Both halves are
+   *  entity labels), then seed pages when the server supports them. Both halves are
    *  idempotent and ADDITIVE — nothing the bank already says is overwritten (#3927), bar the
    *  extraction mode of the plugin's own strategies, which follows its config (#4560) — so
    *  the deepen engine can re-run this every pass. Creates the bank if missing; legacy servers
@@ -672,6 +854,23 @@ export class HindsightClient {
       await this.req("DELETE", this.bankUrl());
       this.log(`[bank] reset ${this.bank}`);
     }
+    await this.configureBankSettings(opts);
+    await this.seedPages(opts.pageTrigger, opts.pages, opts.customPages);
+  }
+
+  /** The config half of `configureBank` (missions, retain strategies, entity labels), without
+   *  seeding pages. Session start calls it directly when the deepen engine — the usual caller of
+   *  `configureBank` — will not run (`autoSeed: false`, or a directory with no git history):
+   *  without it such a bank never got the `conversation` strategy, and every session write-back
+   *  was extracted with the server's generic rules instead of the plugin's mission. */
+  async configureBankSettings(
+    opts: {
+      reset?: boolean;
+      manage?: boolean;
+      extractionMode?: RetainExtractionMode;
+      defaults?: Record<string, unknown>;
+    } = {}
+  ): Promise<void> {
     if (opts.manage === false) {
       this.log(`[bank] manageBankConfig: false — leaving ${this.bank}'s configuration alone`);
     } else {
@@ -691,7 +890,6 @@ export class HindsightClient {
         this.log(`[bank] applied to ${this.bank}: ${Object.keys(manifest.bank).sort().join(", ")}`);
       }
     }
-    await this.seedPages(opts.pageTrigger, opts.pages, opts.customPages);
   }
 
   /**
@@ -803,7 +1001,7 @@ export class HindsightClient {
   /**
    * Reflect: synthesized, root-cause answer over the bank. Bounded so a slow server never hangs a
    * caller — but `timeoutMs` is REQUIRED, deliberately: the right deadline differs by an order of
-   * magnitude between the automatic hook (20s, to fit the host's window) and the agent-invoked
+   * magnitude between the automatic hook (15s, to fit the host's window) and the agent-invoked
    * tool (minutes, on a populated bank). This used to default to 120s, which silently overrode the
    * tool's configured window and aborted every high-budget synthesis mid-flight (#3590).
    */
@@ -811,11 +1009,15 @@ export class HindsightClient {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs);
     try {
-      const resp = await this.fetchWithAuth(this.bankUrl("/reflect"), {
-        method: "POST",
-        body: JSON.stringify({ query, budget: opts.budget ?? "high" }),
-        signal: ctrl.signal,
-      });
+      const resp = await this.fetchWithAuth(
+        this.bankUrl("/reflect"),
+        {
+          method: "POST",
+          body: JSON.stringify({ query, budget: opts.budget ?? "high", ...this.tagFilter }),
+          signal: ctrl.signal,
+        },
+        opts.timeoutMs
+      );
       // Keep the server's body: a bare "reflect 500" in the diag trail is undebuggable after the fact.
       if (!resp.ok)
         throw new ReflectError(
@@ -840,7 +1042,8 @@ export class HindsightClient {
   /**
    * Raw recall with no LLM in the loop, so it still answers when reflect's synthesis times out or
    * 5xxs. The body is `recallOptions` (consolidated observations by default) — a bank that grows
-   * no observations widens it rather than getting nothing back. Returns the texts in rank order.
+   * no observations widens it rather than getting nothing back. Returns the texts in rank order,
+   * each observation followed by `(sources: N)` when the server sends its count.
    *
    * The name predates `recallOptions` (the observation type used to be hardcoded here) and is
    * kept deliberately: this is the client's published surface, so renaming it would break
@@ -853,60 +1056,93 @@ export class HindsightClient {
       // `query` is applied AFTER the spread: everything else is the caller's to override, but a
       // config that could replace the goal with a fixed string would silently recall for the
       // wrong question on every turn.
-      { ...this.recallOptions, query },
+      // The tag filter wins over a `tags` in recallOptions: recallTags is the setting that also
+      // narrows reflect, and two settings answering differently would be a silent split.
+      { ...this.recallOptions, ...this.tagFilter, query },
       [],
       opts.timeoutMs
     );
     if (r.status === 404) return [];
-    const j = (await r.json()) as { results?: { text?: string }[] };
-    return (j.results ?? []).map((x) => (x.text ?? "").trim()).filter(Boolean);
+    const j = (await r.json()) as { results?: { text?: string; proof_count?: number | null }[] };
+    // How many facts back an observation, so the agent can tell one restated fact from knowledge
+    // merged from many (#5078). Servers before #6966 send no count, and the line stays as it was.
+    return (j.results ?? [])
+      .map((x) => {
+        const text = (x.text ?? "").trim();
+        return text && x.proof_count ? `${text} (sources: ${x.proof_count})` : text;
+      })
+      .filter(Boolean);
   }
 
+  /** Set once a server answered on the deprecated `/knowledge-base/...` paths: one from before the
+   *  page routes moved to `/pages/...`. Remove in 2.x. */
+  private legacyPagesPaths = false;
+
   /**
-   * Latch `knowledgePagesSupported = false` iff this response really means the endpoint is absent.
-   * Returns whether it latched. A bank-not-found 404 is NOT a capability verdict — it is the
-   * expected answer before the bank's first retain — so it must never cache a negative (#4607).
+   * Request a page endpoint by its `/pages` sub-path (`""`, `/tree`, `/<id>`, `/nodes/<id>`, …).
+   *
+   * Returns `null` — and latches `pagesSupported = false` — iff the endpoint is really absent: an
+   * unrouted 404 on the `/pages` path AND on its pre-rename `/knowledge-base` twin, which a server
+   * older than the rename still serves (tried once, then remembered). A bank-not-found 404 is NOT
+   * a capability verdict — it is the expected answer before the bank's first retain — so it is
+   * returned as-is and never caches a negative (#4607). A 404's body may already be consumed.
    *
    * Only 404 is tested: `req` throws on every other non-ok status it was not told to tolerate, so
    * the 405/501 this used to check for never reach a caller in the first place.
    */
-  private async pagesUnsupported(r: Response): Promise<boolean> {
-    if (r.status !== 404 || !(await isEndpointMissing(r))) return false;
-    this.knowledgePagesSupported = false;
-    return true;
+  private async pagesReq(
+    method: string,
+    sub: string,
+    body?: unknown,
+    tolerate: number[] = [],
+    timeoutMs?: number
+  ): Promise<Response | null> {
+    const send = (legacy: boolean) =>
+      this.req(method, this.bankUrl(pagesPath(sub, legacy)), body, tolerate, timeoutMs);
+    let r = await send(this.legacyPagesPaths);
+    if (r.status !== 404 || !(await isEndpointMissing(r))) return r;
+    if (!this.legacyPagesPaths) {
+      r = await send(true);
+      if (r.status !== 404 || !(await isEndpointMissing(r))) {
+        this.legacyPagesPaths = true;
+        return r;
+      }
+    }
+    this.pagesSupported = false;
+    return null;
   }
 
   /**
-   * The bank's knowledge-base tree (folders + pages, nested). The tree carries names, source
-   * queries and staleness but NOT synthesized content, so it is cheap enough to poll.
+   * The bank's page tree (folders + pages, nested). The tree carries names and source
+   * queries but NOT synthesized content or staleness (see `TREE`), so it is cheap enough to poll.
    */
-  async tree(): Promise<KnowledgeNode[]> {
-    if (this.knowledgePagesSupported === false) throw new KnowledgePagesUnavailableError();
-    const r = await this.req("GET", this.bankUrl("/knowledge-base/tree"));
-    if (await this.pagesUnsupported(r)) throw new KnowledgePagesUnavailableError();
+  async tree(timeoutMs?: number): Promise<PageNode[]> {
+    if (this.pagesSupported === false) throw new PagesUnavailableError();
+    const r = await this.pagesReq("GET", TREE, undefined, [], timeoutMs);
+    if (!r) throw new PagesUnavailableError();
     // Bank not created yet: it genuinely has no pages, and the capability stays UNKNOWN so the
     // next call (after the first retain mints the bank) asks again instead of short-circuiting.
     if (r.status === 404) return [];
-    this.knowledgePagesSupported = true;
+    this.pagesSupported = true;
     try {
-      return ((await r.json()) as { roots?: KnowledgeNode[] }).roots ?? [];
+      return ((await r.json()) as { roots?: PageNode[] }).roots ?? [];
     } catch {
       return [];
     }
   }
 
   /**
-   * List knowledge pages (ids + names only — no synthesized content), flattened out of the tree
+   * List pages (ids + names only — no synthesized content), flattened out of the tree
    * and shaped as `{items:[…]}` for `parsePageList`. Folders are dropped: they carry no content
    * to read, and a caller enumerating pages wants leaves, not structure.
    *
-   * NOTE the ids are knowledge-base node ids (`kp-…`), NOT the backing mental-model ids. Every
-   * page read/update in this client goes through the same knowledge-base ids, so a page id from
-   * here, from `searchKnowledgePages`, or from a `[[page:<id>]]` link all resolve identically.
+   * NOTE the ids are page node ids (`kp-…`), NOT the backing mental-model ids. Every
+   * page read/update in this client goes through the same page ids, so a page id from
+   * here, from `searchPages`, or from a `[[page:<id>]]` link all resolve identically.
    */
-  async listPages(): Promise<unknown> {
+  async listPages(opts: { timeoutMs?: number } = {}): Promise<unknown> {
     const items: { id: string; name: string; description?: string; folder?: string }[] = [];
-    const walk = (nodes: KnowledgeNode[], folder?: string): void => {
+    const walk = (nodes: PageNode[], folder?: string): void => {
       for (const n of nodes) {
         if (!n?.id || !n?.name) continue;
         if (n.kind === "page") {
@@ -920,48 +1156,60 @@ export class HindsightClient {
         if (n.children?.length) walk(n.children, n.kind === "folder" ? n.name : folder);
       }
     };
-    walk(await this.tree());
+    walk(await this.tree(opts.timeoutMs));
     return { items };
   }
 
   /**
-   * Read one knowledge page's synthesized content by knowledge-base id, shaped by `shapePage` so
+   * Read one page's synthesized content by page id, shaped by `shapePage` so
    * the body arrives once. The endpoint omits the internal reflect trace that built
    * the page — that is 70-95% of the raw bytes and can blow past an MCP host's per-tool-result
    * token cap.
    */
-  async getPage(pageId: string): Promise<unknown> {
-    if (this.knowledgePagesSupported === false) throw new KnowledgePagesUnavailableError();
-    const r = await this.req(
+  async getPage(pageId: string, opts: { timeoutMs?: number } = {}): Promise<unknown> {
+    if (this.pagesSupported === false) throw new PagesUnavailableError();
+    const r = await this.pagesReq(
       "GET",
-      this.bankUrl(`/knowledge-base/pages/${encodeURIComponent(pageId)}`)
+      `/${encodeURIComponent(pageId)}`,
+      undefined,
+      [],
+      opts.timeoutMs
     );
-    if (r.status === 404) throw new Error(`knowledge page not found: ${pageId}`);
+    if (!r) throw new PagesUnavailableError();
+    if (r.status === 404) throw new Error(`page not found: ${pageId}`);
     return shapePage(await r.json());
   }
 
-  /** Hybrid (BM25 + vector, RRF-fused) server-side search over the bank's knowledge pages.
+  /** Read one mental model's stored content (`{name, content, …}`); no LLM call. */
+  async getMentalModel(id: string, opts: { timeoutMs?: number } = {}): Promise<unknown> {
+    const r = await this.req(
+      "GET",
+      // detail=content: the default "full" also carries the reflect trace that built it.
+      this.bankUrl(`/mental-models/${encodeURIComponent(id)}?detail=content`),
+      undefined,
+      [],
+      opts.timeoutMs
+    );
+    if (r.status === 404) throw new Error(`mental model not found: ${id}`);
+    return r.json();
+  }
+
+  /** Hybrid (BM25 + vector, RRF-fused) server-side search over the bank's pages.
    *  Returns page-level hits with a relevance snippet — the real search behind
-   *  hindsight_search_knowledge_pages. */
-  async searchKnowledgePages(
+   *  hindsight_search_pages. */
+  async searchPages(
     query: string,
     opts: { limit?: number; timeoutMs?: number } = {}
   ): Promise<
     { id: string; name: string; source_query?: string; snippet: string; score: number }[]
   > {
-    if (this.knowledgePagesSupported === false) throw new KnowledgePagesUnavailableError();
+    if (this.pagesSupported === false) throw new PagesUnavailableError();
     const q = `?q=${encodeURIComponent(query)}&limit=${opts.limit ?? this.pageSearchLimit}`;
-    const r = await this.req(
-      "GET",
-      this.bankUrl(`/knowledge-base/search${q}`),
-      undefined,
-      [],
-      opts.timeoutMs
-    );
+    const r = await this.pagesReq("GET", `/search${q}`, undefined, [], opts.timeoutMs);
     // Routed through the same check as every other page endpoint. Without it a server with no
-    // knowledge-base API parsed its own 404 body into zero hits and reported "nothing matched"
+    // pages API parsed its own 404 body into zero hits and reported "nothing matched"
     // forever, which reads as an empty bank rather than a missing feature.
-    if (await this.pagesUnsupported(r)) throw new KnowledgePagesUnavailableError();
+    if (!r) throw new PagesUnavailableError();
     if (r.status === 404) return []; // bank not created yet — no pages to match
     const j = (await r.json()) as {
       results?: {
@@ -982,9 +1230,9 @@ export class HindsightClient {
   }
 
   /**
-   * Seed the fixed page taxonomy as knowledge-base pages at the tree root, idempotently.
+   * Seed the fixed page taxonomy as pages at the tree root, idempotently.
    *
-   * Matched by NAME, not id: `/knowledge-base/pages` mints its own `kp-…` id, so a stable
+   * Matched by NAME, not id: `POST /pages` mints its own `kp-…` id, so a stable
    * client-chosen id isn't available to match on (unlike the old mental-model path, which keyed
    * off a slug). Names are unique per folder server-side, which makes them a sound key.
    *
@@ -999,14 +1247,14 @@ export class HindsightClient {
   ): Promise<void> {
     // No project = a bank no single repository owns: the shared-bank clause. Pages seeded under the
     // old bank-named clause drift from it and are PATCHed below, which rebuilds them (#4490).
-    const pages = pagesFor(this.project, pagesConfig, customPages);
-    const existing = new Map<string, KnowledgeNode>();
-    let roots: KnowledgeNode[];
+    const pages = pagesFor(this.project, pagesConfig, customPages, this.pageScope);
+    const existing = new Map<string, PageNode>();
+    let roots: PageNode[];
     try {
       roots = await this.tree();
     } catch (e) {
-      if (e instanceof KnowledgePagesUnavailableError) {
-        this.log(`[bank] knowledge pages unavailable on ${this.apiUrl}; continuing without pages`);
+      if (e instanceof PagesUnavailableError) {
+        this.log(`[bank] pages unavailable on ${this.apiUrl}; continuing without them`);
         return;
       }
       throw e;
@@ -1031,11 +1279,9 @@ export class HindsightClient {
       if (!hit) {
         // 409 = another deepen run seeded this name between our tree read and this POST. That is
         // the outcome we wanted anyway, so tolerate it rather than failing the whole run.
-        const r = await this.req("POST", this.bankUrl("/knowledge-base/pages"), body, [409]);
-        if (await this.pagesUnsupported(r)) {
-          this.log(
-            `[bank] knowledge pages unavailable on ${this.apiUrl}; continuing without pages`
-          );
+        const r = await this.pagesReq("POST", "", body, [409]);
+        if (!r) {
+          this.log(`[bank] pages unavailable on ${this.apiUrl}; continuing without them`);
           return;
         }
         if (r.status === 404) {
@@ -1072,15 +1318,9 @@ export class HindsightClient {
         }
         // The page's OWN resolved trigger (a hashed cron differs per page), not the shared one.
         if (triggerDrift) patch.trigger = pageTriggerPatch(body.trigger);
-        const r = await this.req(
-          "PATCH",
-          this.bankUrl(`/knowledge-base/nodes/${encodeURIComponent(hit.id)}`),
-          patch
-        );
-        if (await this.pagesUnsupported(r)) {
-          this.log(
-            `[bank] knowledge pages unavailable on ${this.apiUrl}; continuing without pages`
-          );
+        const r = await this.pagesReq("PATCH", `/nodes/${encodeURIComponent(hit.id)}`, patch);
+        if (!r) {
+          this.log(`[bank] pages unavailable on ${this.apiUrl}; continuing without them`);
           return;
         }
         // The node vanished under us (a concurrent delete). Skip it — the remaining pages are
@@ -1094,7 +1334,7 @@ export class HindsightClient {
     }
     const initiatives = await this.resyncInitiativeTriggers(roots, pageTrigger);
     this.log(
-      `[bank] knowledge pages seeded on ${this.bank} (scoped to ${this.project ?? "the shared bank"}): ` +
+      `[bank] pages seeded on ${this.bank} (scoped to ${this.project ?? "the shared bank"}): ` +
         `${created} created, ${updated} re-synced, ` +
         `${pages.length - created - updated - vanished} unchanged` +
         (vanished ? `, ${vanished} deleted under us` : "") +
@@ -1111,25 +1351,34 @@ export class HindsightClient {
    * consolidation under the auto-refresh that used to be the default (#3506).
    *
    * Their `name` and `source_query` are written once, from the initiative's own title, and
-   * re-stating either would rebuild a page whose question never changed. The one exception is
-   * the scope clause: a page captured while the clause named the BANK is scoped to a project no
-   * memory is about and comes out empty (#4490), so exactly that clause is swapped for the current
-   * one — the rest of the query, the user's wording included, is kept. The tree read above is
-   * reused rather than re-fetched.
+   * re-stating either would rebuild a page whose question never changed. Two exceptions. The scope
+   * clause: a page captured while the clause named the BANK is scoped to a project no memory is
+   * about and comes out empty (#4490), so exactly that clause is swapped for the current one — the
+   * rest of the query, the user's wording included, is kept. And the question this plugin wrote
+   * before #7007, which let a re-planned page list the dropped plan as current: it is replaced by
+   * the current one, which rebuilds each such page once, on purpose. Pages in subfolders of
+   * Initiatives are included (#6919). The tree read above is reused rather than re-fetched.
    */
   private async resyncInitiativeTriggers(
-    roots: KnowledgeNode[],
+    roots: PageNode[],
     pageTrigger: PageTrigger
   ): Promise<number> {
     const folder = roots.find(
       (n) => n.kind === "folder" && (n.name || "").toLowerCase() === "initiatives"
     );
     const bankScope = pageScopeRule(this.bank);
+    const scope = pageScopeRule(this.project, this.pageScope);
     let updated = 0;
-    for (const page of folder?.children ?? []) {
-      if (page.kind !== "page") continue;
+    // Any depth: a page filed into a subfolder of Initiatives is still an initiative page (#6919).
+    for (const page of pagesUnder(folder?.children ?? [])) {
       const patch: { trigger?: PageTrigger; source_query?: string } = {};
-      const query = page.description?.replace(bankScope, pageScopeRule(this.project));
+      // A query this plugin wrote is rebuilt whole, so a changed `pageScope` — custom wording
+      // included, which leaves nothing to match on once it is gone — reaches it (#6526). One
+      // edited by hand keeps its wording; only the old bank-named clause is swapped out of it.
+      const ours = [initiativeQuery(page.name ?? ""), legacyInitiativeQuery(page.name ?? "")];
+      const query = ours.some((q) => page.description?.startsWith(q))
+        ? ours[0] + scope
+        : page.description?.replace(bankScope, scope);
       if (query !== page.description) patch.source_query = query;
       // No trigger reported = policy unknown, not divergent (a server older than #3572).
       if (page.trigger != null) {
@@ -1137,19 +1386,15 @@ export class HindsightClient {
         if (pageTriggerDrifted(page.trigger, desired)) patch.trigger = pageTriggerPatch(desired);
       }
       if (!patch.trigger && !patch.source_query) continue;
-      const r = await this.req(
-        "PATCH",
-        this.bankUrl(`/knowledge-base/nodes/${encodeURIComponent(page.id)}`),
-        patch
-      );
+      const r = await this.pagesReq("PATCH", `/nodes/${encodeURIComponent(page.id)}`, patch);
       // 404 only: `req` throws on every other non-ok status it was not told to tolerate, so the
-      // 405/501 this used to test for never arrive (see `pagesUnsupported`). No latch here — a
+      // 405/501 this used to test for never arrive (see `pagesReq`). No latch here — a
       // node that has gone missing says nothing about the server's capabilities, and nothing about
       // the pages after it either, so skip it rather than abandoning the rest of the re-sync (this
       // `break`ed while the status still carried a server-wide meaning). If it is the BANK that
       // went rather than one node, this costs one wasted PATCH per initiative page instead of one
       // total — bounded by the folder's size, and the next session re-syncs from scratch anyway.
-      if (r.status === 404) continue;
+      if (!r || r.status === 404) continue;
       updated++;
     }
     return updated;
@@ -1169,8 +1414,13 @@ export class HindsightClient {
   /**
    * Active-path capture: register a major feature as a per-initiative page + a marker memory.
    * New initiative → creates a page under the Initiatives folder.
-   * Update (relatesToPageId) → no new page; only a marker accruing to the existing page, so an
-   * enhancement or a mid-work plan change lands on the initiative it belongs to.
+   * Update (pageId, or a page under Initiatives with the same title) → no new page; only a marker
+   * accruing to the existing page, so an enhancement or a mid-work plan change lands on the
+   * initiative it belongs to.
+   *
+   * The title match is what stops a second page when the agent lost the id it got back (#6919):
+   * the server's unique name per folder stops catching it once the first page is moved into a
+   * subfolder, so the whole Initiatives subtree is searched, case-insensitively.
    *
    * The marker carries its page id in two places, neither of them a tag (#3641):
    * `metadata.relatedPageId` for provenance (visible on the document, and to a reflect loop that
@@ -1182,38 +1432,42 @@ export class HindsightClient {
   async captureInitiative(args: {
     title: string;
     summary: string;
-    relatesToPageId?: string;
+    pageId?: string;
     stamp?: RetainStamp;
     /** Same refresh policy as the seeded pages — an initiative page is one of them, and used to
      *  carry its own hardcoded copy of this trigger. */
     pageTrigger?: PageTrigger;
-  }): Promise<{ page_id: string }> {
-    // `/knowledge-base/pages` mints its OWN page id (kp-…); we can't set it. So for a new initiative
+  }): Promise<CaptureInitiativeResult> {
+    // `POST /pages` mints its OWN page id (kp-…); we can't set it. So for a new initiative
     // we create the page first and adopt the server-assigned id — that id is what the return value
-    // and the marker must use, or `read_knowledge_page(id)` 404s and the `[[page:<id>]]` link
+    // and the marker must use, or `hindsight_read_page(id)` 404s and the `[[page:<id>]]` link
     // points at nothing.
-    let pageId = args.relatesToPageId;
+    let pageId = args.pageId;
+    let folder: PageNode | undefined;
     if (!pageId) {
-      const folderId = await this.ensureFolder("Initiatives");
+      // Fail-open like `ensureFolder`: no tree means no match, and the create below still runs.
+      folder = findRootFolder(await this.tree().catch(() => []), "Initiatives");
+      pageId = folder && findPageByName(folder.children ?? [], args.title);
+    }
+    const isUpdate = !!pageId;
+    if (!pageId) {
+      const folderId = folder?.id ?? (await this.ensureFolder("Initiatives"));
       // Same subject scoping and budget as the seeded pages: an initiative page synthesizes from
       // the same bank, which also holds facts about the dependencies this repo merely uses, and
       // "the project's memory" alone never said WHICH project (#3476). `max_tokens` is stated for
       // the same reason `seedPages` states it — leaving it implicit pins these pages to whatever
       // the server's page default happens to be, which is only coincidentally PAGE_MAX_TOKENS.
-      const r = await this.req("POST", this.bankUrl("/knowledge-base/pages"), {
+      const r = await this.pagesReq("POST", "", {
         name: args.title,
-        source_query:
-          `Summarize the "${args.title}" initiative: what is being built or changed and why, ` +
-          `and its current state — drawn from the project's memory.` +
-          pageScopeRule(this.project),
+        source_query: initiativeQuery(args.title) + pageScopeRule(this.project, this.pageScope),
         parent_id: folderId,
         tags: ["knowledge:feature-work"],
         max_tokens: PAGE_MAX_TOKENS,
         trigger: pageTriggerFor(args.pageTrigger ?? buildPageTrigger(), this.bank, args.title),
       });
       try {
-        const j = (await r.json()) as { page_id?: string; id?: string };
-        pageId = j.page_id ?? j.id;
+        const j = (await r?.json()) as { page_id?: string; id?: string } | undefined;
+        pageId = j?.page_id ?? j?.id;
       } catch {
         /* fall through to the slug fallback below */
       }
@@ -1221,13 +1475,18 @@ export class HindsightClient {
     }
     // "Update", not "Enhancement": a recapture is just as often a plan change (scope/goal/why
     // rewritten) as an addition, and this string is what the page synthesis reads.
-    const verb = args.relatesToPageId ? "Update to an existing initiative" : "New initiative";
-    const content = `${verb}: ${args.title}. ${args.summary}`;
+    // Each marker says where it stands in time, because the creation marker is kept for good and
+    // would otherwise read as the current plan long after a recapture replaced it (#7007).
+    const content = isUpdate
+      ? `Update to an existing initiative: ${args.title}. This is newer than the opening plan and ` +
+        `replaces it where they differ: ${args.summary}`
+      : `New initiative: ${args.title}. Its opening plan, as first approved (a later update ` +
+        `replaces it where they differ): ${args.summary}`;
     // A STABLE id per initiative, so a recapture upserts instead of adding one more document every
     // call (#5076). Keyed on the page, not the title — a recapture may reword it — and two slots:
     // the creation marker keeps what the initiative set out to do, the update marker holds the
     // latest plan change (a newer update supersedes the older one).
-    const markerId = `initiative-marker-${this.slugify(pageId)}${args.relatesToPageId ? "-update" : ""}`;
+    const markerId = `initiative-marker-${this.slugify(pageId)}${isUpdate ? "-update" : ""}`;
     const tags = [...new Set([...(args.stamp?.tags ?? []), "knowledge:feature-work"])];
     // The context rides on every fact extracted from this marker, verbatim (ExtractedFact.context),
     // so the Initiatives overview can link an initiative to its own page from what it retrieved.
@@ -1235,25 +1494,34 @@ export class HindsightClient {
     await this.retain(content, context, markerId, tags, "document", {
       metadata: { ...(args.stamp?.metadata ?? {}), relatedPageId: pageId },
     });
-    return { page_id: pageId };
+    if (!isUpdate) return { page_id: pageId, action: "created" };
+    return {
+      page_id: pageId,
+      action: "updated",
+      // Said only when the agent did not name the page, so it learns the id it lost (#6919).
+      ...(args.pageId
+        ? {}
+        : {
+            note:
+              `An initiative page titled "${args.title}" already existed, so this was recorded ` +
+              `as an update to it. Pass page_id="${pageId}" on later captures of this initiative.`,
+          }),
+    };
   }
 
   /** Find a root folder by name (case-insensitive) or create it; returns its id. Fail-open to undefined. */
   async ensureFolder(name: string): Promise<string | undefined> {
     try {
-      const tree = (await (await this.req("GET", this.bankUrl("/knowledge-base/tree"))).json()) as {
-        roots?: { id?: string; kind?: string; name?: string }[];
-      };
-      const hit = (tree.roots || []).find(
-        (n) => n.kind === "folder" && (n.name || "").toLowerCase() === name.toLowerCase()
-      );
+      const r = await this.pagesReq("GET", TREE);
+      const tree = (await r?.json()) as { roots?: PageNode[] } | undefined;
+      const hit = findRootFolder(tree?.roots ?? [], name);
       if (hit?.id) return hit.id;
     } catch {
       /* fall through to create */
     }
     try {
-      const r = await this.req("POST", this.bankUrl("/knowledge-base/folders"), { name });
-      return ((await r.json()) as { id?: string }).id;
+      const r = await this.pagesReq("POST", "/folders", { name });
+      return ((await r?.json()) as { id?: string } | undefined)?.id;
     } catch {
       return undefined;
     }

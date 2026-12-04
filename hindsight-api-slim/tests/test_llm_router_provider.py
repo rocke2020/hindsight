@@ -83,7 +83,7 @@ def mock_router_response() -> MagicMock:
     choice.finish_reason = "stop"
     response.choices = [choice]
     response.usage = _usage(12, 3)
-    response._hidden_params = {"model": "openai/gpt-4o-mini"}
+    response._hidden_params = {"litellm_model_name": "openai/gpt-4o-mini"}
     return response
 
 
@@ -212,12 +212,27 @@ def _make_router_provider(config: dict[str, Any], mock_router: Any) -> LiteLLMRo
         provider.reasoning_effort = "low"
         provider.timeout = 300.0
         provider._default_headers = {}
-        provider.structured_output_forced_tool = False
+        provider.structured_output_in_prompt = False
         provider.config = config
         provider._litellm = fake_litellm
         provider._router = mock_router
         provider._router_output_cap = None  # tests that exercise the cap override this directly
         return provider
+
+
+@pytest.mark.parametrize(
+    "hidden, expected",
+    [
+        ({"provider_response_model": "glm-5.3-flash", "litellm_model_name": "openai/glm-5.3-flash"}, "glm-5.3-flash"),
+        ({"litellm_model_name": "anthropic/qwen3.5-27b", "model_id": "abc"}, "anthropic/qwen3.5-27b"),
+        ({}, "default"),
+        (None, "default"),
+    ],
+)
+def test_completion_model_names_the_deployment_that_answered(two_step_config, hidden, expected):
+    # #6690: Router responses have no "model" hidden param, so every row used to say "default".
+    provider = _make_router_provider(two_step_config, MagicMock())
+    assert provider._resolve_completion_model(SimpleNamespace(_hidden_params=hidden)) == expected
 
 
 class TestRouterCall:
@@ -343,32 +358,3 @@ class TestRouterCall:
         )
         kwargs = mock_router.acompletion.await_args.kwargs
         assert kwargs["max_completion_tokens"] == 64000
-
-    @pytest.mark.asyncio
-    async def test_call_with_tools(self, two_step_config):
-        response = MagicMock()
-        choice = MagicMock()
-        choice.message.content = None
-        tool_call = MagicMock()
-        tool_call.id = "call_1"
-        tool_call.function.name = "lookup"
-        tool_call.function.arguments = '{"q": "x"}'
-        choice.message.tool_calls = [tool_call]
-        choice.finish_reason = "tool_calls"
-        response.choices = [choice]
-        response.usage = _usage(5, 2)
-        response._hidden_params = {"model": "openai/gpt-4o-mini"}
-
-        mock_router = MagicMock()
-        mock_router.acompletion = AsyncMock(return_value=response)
-        provider = _make_router_provider(two_step_config, mock_router)
-
-        result = await provider.call_with_tools(
-            messages=[{"role": "user", "content": "use tool"}],
-            tools=[{"type": "function", "function": {"name": "lookup", "parameters": {}}}],
-            max_retries=0,
-        )
-        assert result.content is None
-        assert len(result.tool_calls) == 1
-        assert result.tool_calls[0].name == "lookup"
-        assert result.tool_calls[0].arguments == {"q": "x"}

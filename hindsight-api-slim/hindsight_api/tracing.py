@@ -21,7 +21,7 @@ from opentelemetry.trace import Status, StatusCode
 
 if TYPE_CHECKING:
     from opentelemetry.context import Context
-    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace import Span, SpanProcessor, TracerProvider
 
     from .config import HindsightConfig, StaticConfigProxy
 
@@ -115,6 +115,10 @@ class GenAIAttributes:
     # Token usage
     USAGE_INPUT_TOKENS = "gen_ai.usage.input_tokens"
     USAGE_OUTPUT_TOKENS = "gen_ai.usage.output_tokens"
+    # Semconv key for the cached share of USAGE_INPUT_TOKENS (which includes it).
+    # Langfuse subtracts it from input; the old bespoke ``gen_ai.usage.cached_tokens``
+    # was counted on top instead, double-billing every cache hit (#6446).
+    USAGE_CACHE_READ_INPUT_TOKENS = "gen_ai.usage.cache_read.input_tokens"
 
     # Messages and prompts
     SYSTEM_INSTRUCTIONS = "gen_ai.system_instructions"
@@ -142,9 +146,37 @@ PROVIDER_NAME_MAPPING = {
     "chatgpt": "openai",
     "claude-code": "anthropic",
     "cursor": "cursor",
+    "antigravity": "google",
     "github-copilot": "github",
     "mock": "mock",
 }
+
+
+def bank_id_span_processor() -> "SpanProcessor":
+    """A span processor that stamps ``hindsight.bank_id`` on every span started inside a
+    bank-scoped operation.
+
+    Per-bank routing (e.g. an OTel collector sending each bank to its own backend project)
+    keys on this attribute, and the model-call spans that carry token counts start deep
+    inside the operation, so tagging only the operation span left the cost unattributed.
+    Built here so the SDK still loads only when tracing is on.
+    """
+    from opentelemetry.sdk.trace import SpanProcessor
+
+    # Imported here: llm_trace imports this module.
+    from .engine.llm_trace import current_trace_context
+    from .schema_context import get_current_bank_id
+
+    class BankIdSpanProcessor(SpanProcessor):
+        def on_start(self, span: "Span", parent_context: "Context | None" = None) -> None:
+            if span.attributes and "hindsight.bank_id" in span.attributes:
+                return
+            ctx = current_trace_context()
+            bank_id = (ctx.bank_id if ctx else None) or get_current_bank_id()
+            if bank_id:
+                span.set_attribute("hindsight.bank_id", bank_id)
+
+    return BankIdSpanProcessor()
 
 
 def initialize_tracing(
@@ -200,8 +232,9 @@ def initialize_tracing(
         headers=headers_dict,
     )
 
-    # Create tracer provider with batch processor
+    # Create tracer provider: stamp the bank on each span, then batch-export
     provider = TracerProvider(resource=resource)
+    provider.add_span_processor(bank_id_span_processor())
     provider.add_span_processor(BatchSpanProcessor(otlp_exporter))
 
     # Set global tracer provider
@@ -425,7 +458,7 @@ class LLMSpanRecorder:
         output_tokens: int,
         duration: float,
         finish_reason: Optional[str] = None,
-        error: Optional[Exception] = None,
+        error: Optional[BaseException] = None,
         tool_calls: Optional[list[dict[str, Any]]] = None,
         cached_tokens: int = 0,
         thoughts_tokens: Optional[int] = None,
@@ -496,7 +529,7 @@ class LLMSpanRecorder:
                 span.set_attribute(GenAIAttributes.USAGE_INPUT_TOKENS, input_tokens)
                 span.set_attribute(GenAIAttributes.USAGE_OUTPUT_TOKENS, output_tokens)
                 if cached_tokens:
-                    span.set_attribute("gen_ai.usage.cached_tokens", cached_tokens)
+                    span.set_attribute(GenAIAttributes.USAGE_CACHE_READ_INPUT_TOKENS, cached_tokens)
                 # Providers pass this alongside cached_tokens; without an explicit
                 # parameter it fell into **_extra and never reached the span, so the
                 # reasoning half of the billed output was invisible to OTel consumers.

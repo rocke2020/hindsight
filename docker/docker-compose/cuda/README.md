@@ -15,8 +15,8 @@ for NVIDIA GPU-accelerated local embeddings and reranking.
 > The LLM (used for retain/recall/reflect) is external by default (e.g. OpenAI, Anthropic, Ollama, vLLM).
 
 The CUDA runtime is added on top of the full image, whose CPU PyTorch wheel stays
-in the base layers. Expect the result to be **roughly 11 GB on disk**, against
-~9 GB for the base image it builds on.
+in the base layers. Expect the CUDA libraries to add **a few GB on disk** on top
+of the base image it builds on.
 
 ## Prerequisites
 
@@ -99,4 +99,4 @@ docker exec hindsight-cuda python -c "import torch; print(torch.cuda.is_availabl
 - `HINDSIGHT_API_RERANKER_LOCAL_BATCH_SIZE` — optimal batch size varies by GPU and
   model; worth tuning if reranking dominates your recall latency.
 
-See [Configuration](https://hindsight.vectorize.io/developer/configuration) for the full set of knobs.
+See [Configuration](https://hindsight.ai/oss/developer/configuration) for the full set of knobs.

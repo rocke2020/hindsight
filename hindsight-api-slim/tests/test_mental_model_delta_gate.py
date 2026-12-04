@@ -1,4 +1,4 @@
-"""The decision-model gate in front of a delta knowledge-page refresh.
+"""The decision-model gate in front of a delta page refresh.
 
 With a decision model set up, a delta refresh reads the memories new since its last run,
 asks the decision model which could change the page, and hands only those to the delta LLM
@@ -6,6 +6,7 @@ call — reflect never runs. None kept means no LLM call at all, and the waterma
 past them.
 """
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -15,6 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from hindsight_api import MemoryEngine, RequestContext
+from hindsight_api.config import get_config
 from hindsight_api.engine.memories import get_memories
 from hindsight_api.engine.memory_engine import MentalModelRefreshError
 from hindsight_api.engine.reflect.delta_ops import DeltaOperationList
@@ -70,10 +72,12 @@ async def _page_with_new_memories(memory: MemoryEngine, request_context: Request
 def gated(memory: MemoryEngine, monkeypatch):
     """A decision model that keeps only the memory about preferences, and reflect plus
     the delta LLM call recorded."""
-    memory._reflect_decision_model_client = SimpleNamespace(  # type: ignore[assignment]
-        could_change_page=AsyncMock(side_effect=lambda topic, page, text: "prefers" in text)
+    model = SimpleNamespace(
+        provider="typesafe", could_change_page=AsyncMock(side_effect=lambda topic, page, text: "prefers" in text)
     )
-    calls = SimpleNamespace(reflect=[], llm=[])
+    # Injected the way the constructor's decision_engine_for injects the shared engine.
+    monkeypatch.setattr(memory, "_decision_engine_for", lambda operation: model if operation == "reflect" else None)
+    calls = SimpleNamespace(reflect=[], llm=[], model=model)
 
     async def fake_reflect_async(**kwargs):
         calls.reflect.append(kwargs)
@@ -108,8 +112,8 @@ async def test_only_the_kept_memories_reach_the_llm(memory, request_context, gat
 
 
 async def test_nothing_kept_means_no_llm_call(memory, request_context, gated):
-    memory._reflect_decision_model_client.could_change_page.side_effect = None
-    memory._reflect_decision_model_client.could_change_page.return_value = False
+    gated.model.could_change_page.side_effect = None
+    gated.model.could_change_page.return_value = False
     page = await _page_with_new_memories(memory, request_context)
 
     refreshed = await memory.refresh_mental_model(
@@ -141,9 +145,9 @@ async def test_falls_back_to_reflect(memory, request_context, gated, monkeypatch
     if why == "no_decision_model":
         monkeypatch.setattr(memory, "_reflect_decision_model", lambda: None)
     elif why == "over_the_cap":
-        monkeypatch.setattr("hindsight_api.engine.memory_engine._DELTA_GATE_MAX_MEMORIES", 1)
+        monkeypatch.setattr(get_config()._config, "mental_model_delta_gate_max_memories", 1)
     elif why == "decision_model_failed":
-        memory._reflect_decision_model_client.could_change_page.side_effect = RuntimeError("down")
+        gated.model.could_change_page.side_effect = RuntimeError("down")
     page = await _page_with_new_memories(memory, request_context)
     if why == "bank_opted_out":
         await memory._config_resolver.update_bank_config(page.bank_id, {"mental_model_delta_use_decision_model": False})
@@ -154,6 +158,48 @@ async def test_falls_back_to_reflect(memory, request_context, gated, monkeypatch
 
     assert len(gated.reflect) == 1
     assert "delta_gate" not in refreshed["reflect_response"]
+
+
+async def test_a_question_failing_after_others_answered_keeps_its_memory(memory, request_context, gated):
+    async def could_change_page(topic, page, text):
+        if "prefers" in text:
+            return True
+        await asyncio.sleep(0.05)  # fails after the other question answered
+        raise RuntimeError("429 after retries")
+
+    gated.model.could_change_page.side_effect = could_change_page
+    page = await _page_with_new_memories(memory, request_context)
+
+    refreshed = await memory.refresh_mental_model(
+        bank_id=page.bank_id, mental_model_id=page.mm_id, request_context=request_context
+    )
+
+    assert gated.reflect == [], "the gate still replaces reflect"
+    assert RELEVANT in str(gated.llm[0]) and UNRELATED in str(gated.llm[0])
+    assert refreshed["reflect_response"]["delta_gate"] == {"memories": 2, "kept": 2}
+
+
+async def test_a_refresh_bounds_its_questions_in_flight(memory, request_context, gated, monkeypatch):
+    monkeypatch.setattr("hindsight_api.engine.memory_engine._DELTA_GATE_MAX_CONCURRENT", 1)
+    in_flight = peak = 0
+
+    async def could_change_page(topic, page, text):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0.01)
+        in_flight -= 1
+        return "prefers" in text
+
+    gated.model.could_change_page.side_effect = could_change_page
+    page = await _page_with_new_memories(memory, request_context)
+
+    refreshed = await memory.refresh_mental_model(
+        bank_id=page.bank_id, mental_model_id=page.mm_id, request_context=request_context
+    )
+
+    assert peak == 1
+    assert refreshed["reflect_response"]["delta_gate"] == {"memories": 2, "kept": 1}
 
 
 @pytest.mark.parametrize("switch", ["mental_model_refresh_use_decision_model", "reflect_use_decision_model"])
@@ -205,6 +251,33 @@ async def test_a_failed_gated_edit_says_why(memory, request_context, gated, monk
     assert preserved["reflect_response"]["refresh_skipped"] == "delta_ops_failed"
 
 
+class _ProviderStatusError(Exception):
+    """A provider SDK error carrying an HTTP status, like openai's APIStatusError."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"provider answered {status_code}")
+        self.status_code = status_code
+
+
+async def test_a_rate_limited_edit_fails_as_temporary_and_does_not_pause(memory, request_context, gated, monkeypatch):
+    """#6674: a 429 on the delta edit was turned into ``delta_ops_failed``, which lost the
+    error's type and paused automatic refresh. The same 429 in reflect does not pause."""
+    page = await _page_with_new_memories(memory, request_context)
+
+    async def rate_limited(*, messages, **kwargs):
+        raise _ProviderStatusError(429)
+
+    monkeypatch.setattr(memory._mental_model_refresh_llm_config, "call", rate_limited)
+    with pytest.raises(_ProviderStatusError):
+        await memory._handle_refresh_mental_model({"bank_id": page.bank_id, "mental_model_id": page.mm_id})
+
+    assert await memory._automatic_refresh_paused(page.bank_id, page.mm_id) is False
+    preserved = await memory.get_mental_model(
+        bank_id=page.bank_id, mental_model_id=page.mm_id, request_context=request_context
+    )
+    assert preserved["content"] == "# Preferences\n\nThe user prefers concise answers.\n"
+
+
 async def test_the_store_lists_new_memories_in_the_page_scope(memory: MemoryEngine, request_context):
     """The gate's read: the watermark's scope and window, oldest first, capped."""
     bank_id = f"test-delta-gate-scope-{uuid.uuid4().hex[:8]}"
@@ -253,3 +326,12 @@ async def test_the_store_lists_new_memories_in_the_page_scope(memory: MemoryEngi
 
         assert await listed() == ["oldest in window", "newer in window", "newest in window"]
         assert await listed(limit=2) == ["oldest in window", "newer in window"]
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "lots"])
+def test_gate_cap_must_be_a_positive_integer(monkeypatch, raw):
+    from hindsight_api.config import ENV_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES, HindsightConfig
+
+    monkeypatch.setenv(ENV_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES, raw)
+    with pytest.raises(ValueError, match=ENV_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES):
+        HindsightConfig.from_env()

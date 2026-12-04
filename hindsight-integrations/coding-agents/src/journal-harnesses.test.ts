@@ -34,7 +34,10 @@ vi.mock("node:fs", async (importOriginal) => {
 let rawConfig: RawConfig = {};
 vi.mock("./core/config", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./core/config")>();
-  return { ...actual, loadConfig: () => actual.resolveConfig(rawConfig) };
+  return {
+    ...actual,
+    loadConfig: () => actual.resolveConfig({ apiToken: "test-key", ...rawConfig }),
+  };
 });
 
 const zcode = HOOK_HARNESSES.zcode;
@@ -211,9 +214,9 @@ describe("ZCode prompt hook", () => {
       await runHook(zcode.prompt, () => ({
         reflect: async () => "",
         listPages: async () => ({ items: [] }),
-        searchKnowledgePages: async () => [],
+        searchPages: async () => [],
         recallObservations: async () => [],
-        knowledgePagesSupported: false,
+        pagesSupported: false,
       }));
     } finally {
       write.mockRestore();
@@ -293,9 +296,9 @@ describe.each(Object.keys(JOURNAL_REPLY_FIELD))("%s: prompt hook -> Stop hook", 
       await runHook(spec.prompt, () => ({
         reflect: async () => "",
         listPages: async () => ({ items: [] }),
-        searchKnowledgePages: async () => [],
+        searchPages: async () => [],
         recallObservations: async () => [],
-        knowledgePagesSupported: false,
+        pagesSupported: false,
       }));
     } finally {
       write.mockRestore();

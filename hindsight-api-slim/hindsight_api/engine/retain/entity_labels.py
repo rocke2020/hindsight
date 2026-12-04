@@ -110,7 +110,12 @@ def migrate_entity_labels_input(value: Any) -> Any:
     Keeps the request boundary accepting the legacy ``free_values``/``multi_value`` shape (translated to
     the ``type`` field) that ``parse_entity_labels`` already tolerates on the storage-read side, so typing
     the field as ``list[LabelGroup]`` (which publishes the schema in OpenAPI) does not drop those keys.
+
+    Also unwraps the ``{"attributes": [...]}`` envelope that ``parse_entity_labels`` accepts and the
+    config API stores, so a bank configured that way still exports its labels (#6057).
     """
+    if isinstance(value, dict) and "attributes" in value:
+        value = value["attributes"]
     if isinstance(value, list):
         return [_migrate_label_group(item) if isinstance(item, dict) else item for item in value]
     return value
@@ -368,3 +373,32 @@ def split_label_tags(tags: "list[str] | None", keys: "set[str] | None") -> list[
     if not tags or not keys:
         return []
     return [t for t in tags if ":" in t and t.split(":", 1)[0].lower() in keys]
+
+
+def relabelled_unit_tags(
+    existing: "list[str] | None",
+    new_document_tags: "list[str] | None",
+    previous_document_tags: "list[str] | None",
+    keys: "set[str] | None",
+) -> list[str]:
+    """A unit's tags after its document's tags change, when the unit itself is not re-extracted.
+
+    The change is applied as a change: the tags the document dropped leave the unit, the tags it
+    gained join it, and every other tag the unit carries stays. Those other tags are the unit's
+    own, given at extraction and never shown to anyone again — the ``entity_labels`` projection
+    (issues #4068, #6336) and whatever an extension's ``filter_retain_facts`` set (issue #6452),
+    including a tag the extension took away from the document's set. A document whose tags did
+    not change therefore leaves its units exactly as they are.
+
+    A label tag the current config claims is kept even when it equals a tag the document dropped.
+    ``previous_document_tags`` ``None`` (not readable) falls back to the document's new tags plus
+    the config-claimed label tags: without the old set nothing can tell the unit's own tags apart.
+    """
+    new = list(dict.fromkeys(new_document_tags or []))
+    by_config = set(split_label_tags(existing, keys))
+    if previous_document_tags is None:
+        return new + [t for t in dict.fromkeys(existing or []) if t in by_config and t not in new]
+    previous = set(previous_document_tags)
+    dropped = previous - set(new)
+    kept = [t for t in dict.fromkeys(existing or []) if t not in dropped or t in by_config]
+    return kept + [t for t in new if t not in previous and t not in kept]

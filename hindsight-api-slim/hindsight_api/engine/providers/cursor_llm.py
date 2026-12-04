@@ -7,9 +7,10 @@ Lets a Cursor subscription back Hindsight's internal LLM work, the same way
 Unlike those, Cursor's CLI exposes no caller-facing tool or schema surface:
 ``cursor-agent --help`` has ``--output-format text|json|stream-json`` and
 nothing for response formats, JSON schemas, temperature or tool definitions.
-So both structured output and tool calling are prompt-level emulations here —
-we ask for JSON and parse it back, retrying on a parse failure, which is the
-same weaker technique ``claude_code_llm.py`` uses for structured output.
+So structured output is a prompt-level emulation here — we ask for JSON and
+parse it back, retrying on a parse failure, which is the same weaker technique
+``claude_code_llm.py`` uses. Tool calls ride on it like every provider's
+(``tools_via_schema``).
 """
 
 import asyncio
@@ -21,7 +22,6 @@ import shutil
 import tempfile
 import threading
 import time
-import uuid
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
@@ -29,18 +29,15 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from hindsight_api.engine.llm_interface import (
-    LLM_TOOL_CHOICE_AUTO,
     LLMInterface,
-    LLMToolChoice,
-    LLMToolChoiceMode,
+    ProviderAuthError,
     ProviderContentPolicyError,
 )
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
-from hindsight_api.engine.providers.openai_compatible_llm import _strip_code_fences
+from hindsight_api.engine.llm_wrapper import validate_reply
+from hindsight_api.engine.providers.openai_compatible_llm import _strip_code_fences, record_retried_attempt
 from hindsight_api.engine.response_models import (
     LLMCallResult,
-    LLMToolCall,
-    LLMToolCallResult,
     TokenUsage,
 )
 from hindsight_api.engine.structured_output import provider_json_schema
@@ -224,8 +221,6 @@ def _messages_to_prompt(messages: list[dict[str, Any]]) -> str:
             parts.append(str(content))
         elif role == "assistant":
             parts.append(f"[Previous assistant response: {content}]")
-        elif role == "tool":
-            parts.append(f"[Tool result for {msg.get('tool_call_id', '')}: {content}]")
         else:
             parts.append(str(content))
     return "\n\n".join(parts)
@@ -254,11 +249,20 @@ class CursorLLM(LLMInterface):
     ):
         super().__init__(provider, api_key, base_url, model, reasoning_effort, timeout, **kwargs)
         self._warn_reasoning_effort_unsupported()
-        self._binary = _resolve_binary()
-        logger.info(f"Cursor: using CLI at {self._binary} (model={self.model})")
+        self._binary = self._resolve_binary()
+        logger.info(f"{self.provider}: using CLI at {self._binary} (model={self.model})")
 
-    async def _run(self, prompt: str, scope: str) -> _CliTurn:
-        """Run one headless agent turn."""
+    def _resolve_binary(self) -> str:
+        """Find the CLI on PATH; ``AntigravityLLM`` overrides it to find ``agy``."""
+        return _resolve_binary()
+
+    async def _run(self, prompt: str, scope: str, schema: dict[str, Any] | None) -> _CliTurn:
+        """Run one headless agent turn.
+
+        ``schema`` is the response JSON schema, for a CLI that can enforce one natively
+        (``antigravity_llm.py``). ``cursor-agent`` has no such flag, so it is ignored here
+        and the schema rides in the prompt instead.
+        """
         # --mode ask is Cursor's read-only Q&A mode: no edits, no shell. That is the
         # only tool restriction the CLI offers (there is no --tools/--max-turns), so
         # it carries the weight claude_code_llm.py spreads over tools=[] and
@@ -342,7 +346,6 @@ class CursorLLM(LLMInterface):
         result: Any,
         input_tokens: int,
         output_tokens: int,
-        tool_calls: list[LLMToolCall] | None = None,
     ) -> None:
         duration = time.perf_counter() - start
         get_metrics_collector().record_llm_call(
@@ -368,21 +371,20 @@ class CursorLLM(LLMInterface):
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 duration=duration,
-                finish_reason="tool_calls" if tool_calls else "stop",
+                finish_reason="stop",
                 error=None,
-                tool_calls=[{"id": c.id, "name": c.name, "arguments": c.arguments} for c in tool_calls or []] or None,
             )
         except Exception:
-            logger.debug("Cursor span recording failed", exc_info=True)
+            logger.debug(f"{self.provider} span recording failed", exc_info=True)
         if duration > 10.0:
             logger.info(f"slow llm call: scope={scope}, model={self.provider}/{self.model}, time={duration:.3f}s")
 
     async def verify_connection(self) -> None:
         try:
             await self.call(messages=[{"role": "user", "content": "test"}], scope="verification", max_retries=0)
-            logger.info("Cursor connection verified successfully")
+            logger.info(f"{self.provider} connection verified successfully")
         except Exception as e:
-            raise RuntimeError(f"Failed to verify Cursor connection: {e}") from e
+            raise RuntimeError(f"Failed to verify {self.provider} connection: {e}") from e
 
     async def call(
         self,
@@ -400,20 +402,22 @@ class CursorLLM(LLMInterface):
     ) -> LLMCallResult:
         start = time.perf_counter()
         prompt = _messages_to_prompt(messages)
+        schema: dict[str, Any] | None = None
         if response_format is not None and hasattr(response_format, "model_json_schema"):
             schema = provider_json_schema(response_format)
             prompt += (
                 "\n\nYou must respond with valid JSON matching this schema:\n"
-                f"{json.dumps(schema, indent=2, ensure_ascii=False)}\n\n"
+                f"{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}\n\n"
                 "Respond with ONLY the JSON, no markdown formatting."
             )
 
         last_exception: Exception | None = None
         for attempt in range(max_retries + 1):
+            attempt_started = time.perf_counter()
             try:
                 async with attempt_context() if attempt_context is not None else nullcontext():
-                    set_stage(f"llm.cursor.{scope}.attempt={attempt + 1}/{max_retries + 1}")
-                    turn = await self._run(prompt, scope)
+                    set_stage(f"llm.{self.provider}.{scope}.attempt={attempt + 1}/{max_retries + 1}")
+                    turn = await self._run(prompt, scope, schema)
                 text, in_tok, out_tok = turn.text, turn.input_tokens, turn.output_tokens
 
                 stash_response_usage(LLMResponseUsage(input_tokens=in_tok, output_tokens=out_tok))
@@ -424,13 +428,15 @@ class CursorLLM(LLMInterface):
                     try:
                         data = _extract_json(text)
                     except json.JSONDecodeError as e:
-                        logger.warning(f"Cursor JSON parse error (attempt {attempt + 1}/{max_retries + 1}): {e}")
+                        logger.warning(
+                            f"{self.provider} JSON parse error (attempt {attempt + 1}/{max_retries + 1}): {e}"
+                        )
                         if attempt < max_retries:
                             last_exception = e
                             await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
                             continue
                         raise
-                    result = data if skip_validation else response_format.model_validate(data)
+                    result = data if skip_validation else validate_reply(response_format, data)
 
                 self._record(scope, start, messages, result, in_tok, out_tok)
                 return LLMCallResult(
@@ -441,137 +447,24 @@ class CursorLLM(LLMInterface):
             except ValidationError:
                 # Replaying the same prompt earns the same schema violation (#1412).
                 raise
-            except ProviderContentPolicyError:
-                # Permanent refusal: every replay earns the same block.
+            except (ProviderContentPolicyError, ProviderAuthError):
+                # Permanent: every replay earns the same block, or the same missing login.
                 raise
             except Exception as e:
                 last_exception = e
                 if attempt < max_retries:
-                    logger.warning(f"Cursor error (attempt {attempt + 1}/{max_retries + 1}): {e}")
+                    logger.warning(f"{self.provider} error (attempt {attempt + 1}/{max_retries + 1}): {e}")
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
+                    )
                     await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
                     continue
-                logger.error(f"Cursor error after {max_retries + 1} attempts: {e}")
-                raise
-
-        assert last_exception is not None
-        raise last_exception
-
-    async def call_with_tools(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
-        max_completion_tokens: int | None = None,
-        temperature: float | None = None,
-        scope: str = "tools",
-        max_retries: int = 5,
-        initial_backoff: float = 1.0,
-        max_backoff: float = 30.0,
-        tool_choice: LLMToolChoice = LLM_TOOL_CHOICE_AUTO,
-        attempt_context: Callable[[], AbstractAsyncContextManager[None]] | None = None,
-    ) -> LLMToolCallResult:
-        """Emulate tool calling by asking for a JSON envelope naming the calls.
-
-        The headless CLI gives the caller no way to declare tools or read tool
-        calls back, so the forced-synthetic-tool trick ``github_copilot_llm.py``
-        and ``codex_llm.py`` use is unavailable. Describing the tools in the
-        prompt and parsing the model's chosen call out of JSON is what is left.
-        """
-        start = time.perf_counter()
-        prompt = _messages_to_prompt(messages)
-
-        if tool_choice.mode is LLMToolChoiceMode.NONE or not tools:
-            usable: list[dict[str, Any]] = []
-        elif tool_choice.mode is LLMToolChoiceMode.NAMED:
-            forced = tool_choice.selected_function_name
-            usable = [t for t in tools if t.get("function", {}).get("name") == forced]
-            if not usable:
-                logger.warning(f"Cursor: forced tool '{forced}' not found in available tools")
-                usable = tools
-        else:
-            usable = tools
-
-        if usable:
-            specs = [
-                {
-                    "name": t.get("function", {}).get("name", ""),
-                    "description": t.get("function", {}).get("description", ""),
-                    "parameters": t.get("function", {}).get("parameters", {}),
-                }
-                for t in usable
-            ]
-            if tool_choice.mode is LLMToolChoiceMode.NAMED:
-                requirement = f"You MUST call the '{tool_choice.selected_function_name}' tool."
-            elif tool_choice.mode is LLMToolChoiceMode.REQUIRED:
-                requirement = "You MUST call at least one tool; an empty tool_calls list is not allowed."
-            else:
-                requirement = "Call tools only if they help; otherwise return an empty tool_calls list."
-            prompt += (
-                "\n\nYou have access to these tools:\n"
-                f"{json.dumps(specs, indent=2, ensure_ascii=False)}\n\n"
-                f"{requirement}\n"
-                "Respond with ONLY a JSON object of this exact shape, no markdown formatting:\n"
-                '{"content": "<your text answer, or null>", '
-                '"tool_calls": [{"name": "<tool name>", "arguments": {<tool arguments>}}]}'
-            )
-        else:
-            prompt += "\n\nDo not call any tools. Answer directly with text."
-
-        last_exception: Exception | None = None
-        for attempt in range(max_retries + 1):
-            try:
-                async with attempt_context() if attempt_context is not None else nullcontext():
-                    set_stage(f"llm.cursor.tools.attempt={attempt + 1}/{max_retries + 1}")
-                    turn = await self._run(prompt, scope)
-                text, in_tok, out_tok = turn.text, turn.input_tokens, turn.output_tokens
-                stash_response_usage(LLMResponseUsage(input_tokens=in_tok, output_tokens=out_tok))
-
-                tool_calls: list[LLMToolCall] = []
-                content: str | None = text or None
-                if usable:
-                    try:
-                        data = _extract_json(text)
-                    except json.JSONDecodeError as e:
-                        logger.warning(f"Cursor tool JSON parse error (attempt {attempt + 1}/{max_retries + 1}): {e}")
-                        if attempt < max_retries:
-                            last_exception = e
-                            await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
-                            continue
-                        raise
-                    if not isinstance(data, dict):
-                        data = {"content": text}
-                    raw_content = data.get("content")
-                    content = raw_content if isinstance(raw_content, str) and raw_content else None
-                    valid_names = {s["name"] for s in specs}
-                    for entry in data.get("tool_calls") or []:
-                        if not isinstance(entry, dict) or entry.get("name") not in valid_names:
-                            continue
-                        arguments = entry.get("arguments")
-                        tool_calls.append(
-                            LLMToolCall(
-                                id=f"call_{uuid.uuid4().hex[:16]}",
-                                name=entry["name"],
-                                arguments=arguments if isinstance(arguments, dict) else {},
-                            )
-                        )
-
-                self._record(scope, start, messages, content, in_tok, out_tok, tool_calls)
-                return LLMToolCallResult(
-                    content=content,
-                    tool_calls=tool_calls,
-                    finish_reason="tool_calls" if tool_calls else "stop",
-                    input_tokens=in_tok,
-                    output_tokens=out_tok,
-                )
-
-            except ProviderContentPolicyError:
-                raise
-            except Exception as e:
-                last_exception = e
-                if attempt < max_retries:
-                    logger.warning(f"Cursor tool call error (attempt {attempt + 1}/{max_retries + 1}): {e}")
-                    await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
-                    continue
-                logger.error(f"Cursor tool call error after {max_retries + 1} attempts: {e}")
+                logger.error(f"{self.provider} error after {max_retries + 1} attempts: {e}")
                 raise
 
         assert last_exception is not None

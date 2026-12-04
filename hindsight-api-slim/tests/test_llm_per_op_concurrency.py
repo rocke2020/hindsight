@@ -17,7 +17,6 @@ import pytest
 from openai import APIConnectionError
 
 from hindsight_api._cross_loop import CrossLoopSemaphore
-from hindsight_api.config import clear_config_cache
 from hindsight_api.engine import llm_wrapper
 from hindsight_api.engine.llm_trace import LLMTraceContext, reset_trace_context, set_trace_context
 from hindsight_api.engine.llm_wrapper import (
@@ -298,8 +297,7 @@ class TestSemaphoreEnforcement:
         assert peak == 1, f"refresh cap should serialize the refresh's reflect calls, peak={peak}"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("with_tools", [False, True])
-    async def test_unrelated_call_can_run_while_retrying_call_backs_off(self, with_tools):
+    async def test_unrelated_call_can_run_while_retrying_call_backs_off(self):
         """A logical call's retry sleep must not occupy the global permit."""
         provider = LLMProvider(provider="openai", api_key="test", base_url="", model="test-model")
         entered_backoff = asyncio.Event()
@@ -317,15 +315,10 @@ class TestSemaphoreEnforcement:
                 await release_backoff.wait()
             return "ok"
 
-        method = "call_with_tools" if with_tools else "call"
-        setattr(provider._provider_impl, method, retrying_mock_call)
+        provider._provider_impl.call = retrying_mock_call
 
         async def invoke(content):
-            kwargs = {"messages": [{"role": "user", "content": content}], "scope": "retain"}
-            if with_tools:
-                kwargs["tools"] = []
-                return await provider.call_with_tools(**kwargs)
-            return await provider.call(**kwargs)
+            return await provider.call(messages=[{"role": "user", "content": content}], scope="retain")
 
         with patch.object(llm_wrapper, "_global_llm_semaphore", CrossLoopSemaphore(1)):
             retrying = asyncio.create_task(invoke("retrying"))
@@ -542,3 +535,38 @@ async def test_worker_task_llm_calls_queue_as_background():
         await asyncio.gather(worker, live)
 
     assert served == ["live", "worker"]
+
+
+@pytest.mark.asyncio
+async def test_llm_calls_queue_by_the_tenant_bank_and_document_they_run_for():
+    """The permit queue reads tenant, bank and document from the engine's context.
+
+    Bank `a` queues three calls for one document, then bank `b` queues one. Banks take
+    turns, so `b` is served second rather than after all of `a`'s calls.
+    """
+    from hindsight_api.engine.llm_trace import reset_call_metadata, set_call_metadata
+    from hindsight_api.schema_context import _current_bank_id, _current_schema
+
+    global_sem = CrossLoopSemaphore(1)
+    served: list[str] = []
+
+    async def call(tag: str, bank: str, document: str) -> None:
+        _current_schema.set("tenant_x")
+        _current_bank_id.set(bank)
+        token = set_call_metadata({"document_id": document})
+        try:
+            async with llm_wrapper._attempt_permits("retain_extract_facts"):
+                served.append(tag)
+        finally:
+            reset_call_metadata(token)
+
+    with patch.object(llm_wrapper, "_global_llm_semaphore", global_sem):
+        await global_sem.acquire()
+        tasks = []
+        for tag, bank in [("a0", "a"), ("a1", "a"), ("a2", "a"), ("b0", "b")]:
+            tasks.append(asyncio.create_task(call(tag, bank, f"{bank}-doc")))
+            await asyncio.sleep(0.005)
+        global_sem.release()
+        await asyncio.gather(*tasks)
+
+    assert served == ["a0", "b0", "a1", "a2"]

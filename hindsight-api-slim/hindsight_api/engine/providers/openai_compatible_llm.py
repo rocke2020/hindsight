@@ -28,11 +28,12 @@ import time
 from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from types import SimpleNamespace
 from typing import Any, Callable, Literal
 from urllib.parse import parse_qs, urlparse, urlunparse
 
 import aiohttp
-from openai import APIConnectionError, APIStatusError, AsyncOpenAI, LengthFinishReasonError
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI, LengthFinishReasonError, Timeout
 
 from hindsight_api.config import get_config
 from hindsight_api.engine.aiohttp_session import LoopLocalSession, UpstreamHTTPError, raise_for_status
@@ -45,11 +46,9 @@ from hindsight_api.engine.cache_affinity import (
     resolve_cache_affinity,
 )
 from hindsight_api.engine.llm_interface import (
-    LLM_TOOL_CHOICE_AUTO,
     LLMInterface,
-    LLMToolChoice,
-    LLMToolChoiceMode,
     OutputTooLongError,
+    ProviderContentPolicyError,
     ProviderRateLimitResetError,
 )
 from hindsight_api.engine.llm_trace import LLMResponseUsage, current_response_usage, stash_response_usage
@@ -58,16 +57,36 @@ from hindsight_api.engine.llm_transport import (
     build_sdk_timeout,
     describe_llm_error,
 )
-from hindsight_api.engine.llm_wrapper import parse_llm_json
+from hindsight_api.engine.llm_wrapper import parse_llm_json, validate_reply
 from hindsight_api.engine.providers.llm_debug import dump_request_on_4xx
-from hindsight_api.engine.providers.openai_compatible_headers import with_openai_compatible_user_agent
+from hindsight_api.engine.providers.openai_compatible_headers import (
+    with_openai_compatible_user_agent,
+    with_openrouter_attribution,
+)
+from hindsight_api.engine.providers.tools_via_schema import native_call_reply
 from hindsight_api.engine.remote_retry import jittered_backoff
-from hindsight_api.engine.response_models import LLMToolCall, LLMToolCallResult, TokenUsage
+from hindsight_api.engine.response_models import (
+    BatchRequest,
+    BatchRequestCounts,
+    BatchResult,
+    BatchStatus,
+    BatchSubmission,
+    TokenUsage,
+)
 from hindsight_api.engine.structured_output import provider_json_schema, strict_json_schema
 from hindsight_api.metrics import get_metrics_collector
 from hindsight_api.worker.stage import set_stage
 
 from ..response_models import LLMCallResult
+
+# The line that introduces the schema pasted into the prompt on the soft path. It was "You
+# must respond with valid JSON matching this schema:", and Gemma 4 on vLLM, writing retain
+# unconstrained, sometimes answered with the schema itself instead of the facts: 6 of 2,278
+# retain chunks. Worded as a description the answer must not repeat, 0 of 1,615.
+_SCHEMA_INSTRUCTION = (
+    "Respond with one JSON object holding your answer, shaped as this JSON Schema describes. "
+    "The schema is a description, not the answer: never repeat it."
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +94,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_LLM_SEED = 4242
 JSON_MODE_USER_HINT = "Return valid json only."
 DEFAULT_VERIFICATION_MAX_COMPLETION_TOKENS = 512
+OPENAI_BATCH_ENDPOINT: Literal["/v1/chat/completions"] = "/v1/chat/completions"
 
 
 def _validate_ollama_num_ctx(value: Any) -> int | None:
@@ -87,19 +107,6 @@ def _validate_ollama_num_ctx(value: Any) -> int | None:
         raise ValueError(f"ollama_num_ctx must be >= 1, got {value}")
     return value
 
-
-# Provider implementations that advertise tool_choice="required"
-# but silently ignore it: instead of forcing a tool call they return
-# finish_reason "stop"/"tool_calls" with an EMPTY tool_calls array and no error.
-# Reflect's agent loop then sees no tool call, runs synthesis with no retrieval,
-# and answers "I don't have information" even when the bank holds the answer.
-# See issues #1563 (LM Studio), #1179 (LM Studio + Qwen), #1877 (vLLM with
-# --enable-auto-tool-choice). The generic OpenAI provider is intentionally not
-# inferred from its URL: custom OpenAI-compatible endpoints can implement the
-# required-tool contract, and silently downgrading them changes request semantics.
-# llama-server (the "llamacpp" provider) honors "required" correctly and is
-# intentionally excluded (#1179).
-_TOOL_CHOICE_REQUIRED_UNSUPPORTED_PROVIDERS = frozenset({"lmstudio", "ollama"})
 
 # Local providers whose OpenAI-compatible surface always lives under a `/v1`
 # path (LM Studio: http://localhost:1234/v1, Ollama: http://localhost:11434/v1).
@@ -333,7 +340,15 @@ def _message_for_choice(choice: Any) -> Any:
 
 
 def _message_content(message: Any) -> Any:
-    return _response_get(message, "content")
+    content = _response_get(message, "content")
+    # Mistral's reasoning models send content as typed blocks, e.g.
+    # [{"type": "thinking", ...}, {"type": "text", "text": "ok"}]. Keep the text
+    # blocks and drop the thinking ones; usage already counts the reasoning (#6758).
+    if isinstance(content, list):
+        return "".join(
+            _response_get(block, "text") or "" for block in content if _response_get(block, "type") == "text"
+        )
+    return content
 
 
 def _message_tool_calls(message: Any) -> Any:
@@ -398,10 +413,10 @@ def record_retried_attempt(
     model: str,
     scope: str,
     messages: list[dict[str, Any]],
-    error: ProviderResponseError,
+    error: BaseException,
     started: float,
 ) -> None:
-    """Trace an attempt that came back unusable and is about to be retried.
+    """Trace an attempt that failed (an unusable reply, a timeout, a dropped connection) and is about to be retried.
 
     The final failure is traced by the wrapper, but a retried attempt otherwise leaves
     only a log line: it was still billed (often for reasoning tokens), and counting
@@ -410,6 +425,9 @@ def record_retried_attempt(
     from hindsight_api.tracing import get_span_recorder
 
     usage = current_response_usage()
+    # Consumed here: a later attempt that dies before any reply (a timeout) would
+    # otherwise attach this attempt's tokens again and count them twice.
+    stash_response_usage(None)
     duration = time.perf_counter() - started
     get_metrics_collector().record_llm_call(
         provider=provider,
@@ -434,7 +452,7 @@ def record_retried_attempt(
         thoughts_tokens=usage.thoughts_tokens if usage else 0,
         duration=duration,
         error=error,
-        served_by=error.served_by,
+        served_by=getattr(error, "served_by", None),
     )
 
 
@@ -443,7 +461,9 @@ def _is_openrouter(provider: str, base_url: str | None) -> bool:
     return provider == "openrouter" or urlparse(base_url or "").hostname == "openrouter.ai"
 
 
-def _content_or_error(response: Any, *, provider: str, model: str, scope: str) -> tuple[str, Any]:
+def _content_or_error(
+    response: Any, *, provider: str, model: str, scope: str, response_format: Any = None
+) -> tuple[str, Any]:
     """Extract message.content, turning provider shape issues into useful errors.
 
     Raises ``OutputTooLongError`` on a token-limit truncation and
@@ -483,13 +503,22 @@ def _content_or_error(response: Any, *, provider: str, model: str, scope: str) -
     content = _message_content(message)
     if content is None or content == "":
         tool_calls = _message_tool_calls(message)
+        native = native_call_reply(response_format, tool_calls)
+        if native is not None:
+            return native, choice
         refusal = _message_refusal(message)
-        retryable = finish_reason not in {"content_filter"}
+        if finish_reason == "content_filter":
+            # A content block is permanent, like the other providers' refusals: the
+            # worker fails it once and HTTP answers 422 instead of retrying (#6503).
+            raise ProviderContentPolicyError(
+                f"Provider blocked the request ({provider}/{model}, scope={scope}, "
+                "finish_reason=content_filter); not retrying"
+            )
         raise ProviderResponseError(
             f"Provider returned empty message content ({provider}/{model}, scope={scope}, "
             f"finish_reason={finish_reason}, has_tool_calls={bool(tool_calls)}, "
             f"refusal={bool(refusal)})",
-            retryable=retryable,
+            retryable=True,
         )
     return content, choice
 
@@ -562,6 +591,57 @@ def visible_token_usage(response: Any) -> TokenUsage:
     )
 
 
+def batch_result_from_chat_completion(custom_id: str, body: dict[str, Any] | None, error: Any = None) -> BatchResult:
+    """One batch output line, given as an OpenAI chat-completion ``body`` (or an ``error``), as a BatchResult.
+
+    Shared by the providers whose batch output is OpenAI-shaped. A line whose body is
+    an error response (non-2xx, no choices) is a failed request, not an empty answer.
+    """
+    if error:
+        return BatchResult(custom_id=custom_id, error=str(error))
+    body = body or {}
+    choices = body.get("choices") or []
+    if not choices and body.get("error"):
+        return BatchResult(custom_id=custom_id, error=str(body["error"]))
+    content = _message_content(choices[0].get("message") or {}) if choices else None
+    usage = TokenUsage()
+    if body.get("usage"):
+        # The same usage block a live call returns, read the same way (cached and reasoning tokens included).
+        usage_obj = json.loads(json.dumps(body["usage"]), object_hook=lambda d: SimpleNamespace(**d))
+        usage = visible_token_usage(SimpleNamespace(usage=usage_obj))
+    return BatchResult(custom_id=custom_id, content=content, usage=usage)
+
+
+_TEXT_PART_TYPES = ("text", "input_text")
+
+
+def _content_text(content: Any) -> str:
+    """The text of a message, whether its content is a string or a list of parts."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") in _TEXT_PART_TYPES)
+    return ""
+
+
+def _prepend_text(content: Any, text: str) -> Any:
+    """``text`` put in front of a message's text, keeping any image/file parts.
+
+    A part list (multimodal) gets it in its first text part, or in a new text part when
+    the message is images only.
+    """
+    if isinstance(content, str):
+        return f"{text}\n\n{content}"
+    parts = list(content)
+    for i, part in enumerate(parts):
+        if isinstance(part, dict) and part.get("type") in _TEXT_PART_TYPES:
+            parts[i] = {**part, "text": f"{text}\n\n{part.get('text', '')}"}
+            return parts
+    # Responses-API parts are typed input_*; chat parts are plain.
+    responses_shape = any(isinstance(p, dict) and str(p.get("type", "")).startswith("input_") for p in parts)
+    return [{"type": "input_text" if responses_shape else "text", "text": text}, *parts]
+
+
 def _ensure_json_word_in_user_message(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Some OpenAI-compatible gateways require 'json' in a user message for json_object mode."""
 
@@ -569,32 +649,22 @@ def _ensure_json_word_in_user_message(messages: list[dict[str, Any]]) -> list[di
     user_indexes = [
         index
         for index, message in enumerate(normalized)
-        if message.get("role") == "user" and isinstance(message.get("content"), str)
+        # A multimodal turn (a retained image) counts too. When only string turns
+        # counted, an image-only conversation got the hint as a new user turn after the
+        # image one, and strict chat templates refuse two user turns in a row with
+        # "Conversation roles must alternate" (#6349).
+        if message.get("role") == "user" and isinstance(message.get("content"), (str, list))
     ]
     if not user_indexes:
         normalized.append({"role": "user", "content": JSON_MODE_USER_HINT})
         return normalized
 
-    if any("json" in normalized[index]["content"] for index in user_indexes):
+    if any("json" in _content_text(normalized[index]["content"]) for index in user_indexes):
         return normalized
 
     last_user = user_indexes[-1]
-    normalized[last_user]["content"] = f"{JSON_MODE_USER_HINT}\n\n{normalized[last_user]['content']}"
+    normalized[last_user]["content"] = _prepend_text(normalized[last_user]["content"], JSON_MODE_USER_HINT)
     return normalized
-
-
-# Provider implementations that reject every tool_choice except "auto" with an
-# HTTP 400 rather than ignoring it. Meta Model API: 'only `"auto"` is supported
-# for `tool_choice`. `"none"`, `"required"`, and named function choices are not
-# currently supported'. Reflect's agent loop forces a retrieval tool on its first
-# turn, so without this every reflect call against Meta fails outright.
-# Z.AI answers the same way: 'Tool choice must be auto' (#4246).
-_NON_AUTO_TOOL_CHOICE_UNSUPPORTED_PROVIDERS = frozenset({"meta", "zai"})
-
-# Vendor namespaces a gateway puts in front of the model id when it routes to one
-# of those endpoints. The gateway is the provider, so the set above cannot see
-# them: OpenRouter serves Z.AI as "z-ai/glm-5.3-flash".
-_NON_AUTO_TOOL_CHOICE_UNSUPPORTED_MODEL_VENDORS = frozenset({"z-ai", "zai"})
 
 
 def _summarize_status_error(e: APIStatusError, body_max: int = 400) -> str:
@@ -647,39 +717,6 @@ _RATE_LIMIT_WINDOW_RE = re.compile(
 # on (a naive single-component match would silently read "6m0s" as "0s").
 _GO_DURATION_RE = re.compile(r"(?P<amount>\d+(?:\.\d+)?)(?P<unit>ms|s|m|h|d)")
 _GO_DURATION_UNIT_SECONDS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
-
-
-def _asks_for_reasoning_effort_none(e: APIStatusError) -> bool:
-    """Whether OpenAI rejected function tools and named ``reasoning_effort="none"`` as the fix.
-
-    Some OpenAI reasoning models refuse function tools on /v1/chat/completions at
-    any effort level *including an absent one* -- verified for gpt-5.6-terra and
-    gpt-6-luna (#4891):
-
-        Function tools with reasoning_effort are not supported for gpt-6-luna in
-        /v1/chat/completions. To use function tools, use /v1/responses or set
-        reasoning_effort to 'none'.
-
-    The error carries its own remedy, so match on that rather than on a model name:
-    the set of affected models is OpenAI's to grow, and reflect (a tool-calling
-    loop) otherwise fails outright until the operator discovers the setting.
-    """
-    # The remedy lives in the response body, not in the exception's own message.
-    message = _summarize_status_error(e, body_max=1000)
-    return "reasoning_effort" in message and "'none'" in message
-
-
-def _rejects_tool_choice(e: APIStatusError) -> bool:
-    """Whether the endpoint refused the request because of its ``tool_choice``.
-
-    The static lists above cover endpoints that always refuse a forced choice. Some
-    refuse it only in one mode, so no model name can tell: Alibaba's Qwen 3.8 host
-    (direct or through OpenRouter) answers "The tool_choice parameter does not
-    support being set to required or object in thinking mode", while vLLM and Groq
-    serve the same weights and accept it. Reflect forces its first retrieval call,
-    so without this every reflect against that host failed on its first request.
-    """
-    return e.status_code == 400 and "tool_choice" in _summarize_status_error(e, body_max=1000)
 
 
 def _parse_go_duration_seconds(text: str) -> float | None:
@@ -913,9 +950,7 @@ class OpenAICompatibleLLM(LLMInterface):
             base_url: Base URL for the API (uses defaults for groq/ollama/lmstudio if empty).
             model: Model name.
             reasoning_effort: Reasoning effort level for supported models
-                ("none", "low", "medium", "high"). "none" is required when calling
-                function tools on some reasoning models, which reject every other
-                value — including omitting the parameter entirely.
+                ("none", "low", "medium", "high").
             timeout: Request timeout in seconds (uses env var or 120s default).
             groq_service_tier: Groq service tier ("on_demand", "flex", "auto").
             extra_body: Extra body params merged into every API call.
@@ -1030,6 +1065,9 @@ class OpenAICompatibleLLM(LLMInterface):
             parse_cache_affinity(cache_affinity), self.provider, self.base_url
         )
 
+        if self.provider == "openrouter":
+            default_headers = with_openrouter_attribution(default_headers)
+
         # Create OpenAI client — extract query params from base_url (e.g. Azure api-version)
         client_kwargs: dict[str, Any] = {
             "api_key": self.api_key,
@@ -1049,8 +1087,10 @@ class OpenAICompatibleLLM(LLMInterface):
         if self.timeout:
             # Per-phase, not a bare float: a float sets connect to the full request
             # budget too, so an endpoint that never completes its handshake stalls for
-            # the whole llm_timeout instead of failing in seconds (issue #3881).
-            client_kwargs["timeout"] = build_sdk_timeout(self.timeout)
+            # the whole llm_timeout instead of failing in seconds (issue #3881). Built with
+            # openai's own Timeout: openai 3.x runs on httpx2 and rejects an httpx.Timeout
+            # at construction, while 2.x re-exports httpx's, so it fits both (#7065).
+            client_kwargs["timeout"] = build_sdk_timeout(self.timeout, Timeout)
 
         self._client = AsyncOpenAI(**client_kwargs)
         # Ollama's native /api/chat is not reachable through the SDK, so that path
@@ -1086,35 +1126,6 @@ class OpenAICompatibleLLM(LLMInterface):
             f"Cache affinity resolved: provider={self.provider}, base_url={self.base_url or 'default'}, "
             f"mode={self._cache_affinity.value}"
         )
-
-    def _drops_tool_choice_required(self) -> bool:
-        """Whether this endpoint silently ignores ``tool_choice="required"``.
-
-        Only explicitly identified provider implementations are classified as
-        unsupported. A custom base URL does not identify endpoint capabilities:
-        an OpenAI-compatible endpoint may correctly enforce required tool calls,
-        and replacing ``required`` with ``auto`` would violate the caller's named
-        tool choice after the tools list has been narrowed.
-        """
-        return self.provider in _TOOL_CHOICE_REQUIRED_UNSUPPORTED_PROVIDERS
-
-    def _rejects_non_auto_tool_choice(self) -> bool:
-        """Whether this endpoint rejects every ``tool_choice`` except ``"auto"``.
-
-        Distinct from ``_drops_tool_choice_required``: those endpoints accept the
-        field and quietly ignore it, so reflect gets a useless answer. These
-        endpoints fail the request outright with HTTP 400, so reflect gets no
-        answer at all. Meta Model API is the first of them — it rejects "none",
-        "required" and named choices alike.
-
-        A gateway reports itself as the provider, so the same endpoint reached
-        through one is identified by the vendor namespace of the model id. The
-        bare model name is not matched: it names the weights, not the endpoint.
-        """
-        if self.provider in _NON_AUTO_TOOL_CHOICE_UNSUPPORTED_PROVIDERS:
-            return True
-        namespaces = self.model.lower().split("/")[:-1]
-        return any(ns in _NON_AUTO_TOOL_CHOICE_UNSUPPORTED_MODEL_VENDORS for ns in namespaces)
 
     def _verification_max_completion_tokens(self) -> int:
         """Return the startup verification budget for OpenAI-compatible gateways."""
@@ -1350,6 +1361,8 @@ class OpenAICompatibleLLM(LLMInterface):
 
         # Prepare response format ONCE before retry loop
         if response_format is not None:
+            # A backend without json_schema takes the schema in the prompt instead.
+            strict_schema = strict_schema and self._supports_strict_schema()
             schema = None
             if hasattr(response_format, "model_json_schema"):
                 schema = strict_json_schema(response_format) if strict_schema else provider_json_schema(response_format)
@@ -1365,9 +1378,16 @@ class OpenAICompatibleLLM(LLMInterface):
                     },
                 }
             else:
-                # Soft enforcement: add schema to prompt and use json_object mode
+                # Soft enforcement: the schema in the prompt, plus json_object, or, with
+                # ENV_LLM_OPENAI_COMPATIBLE_ENFORCE_SCHEMA, the schema enforced by the backend.
+                # The prompt keeps the schema either way: a grammar forces only the required
+                # fields, and without the text Gemma 4 never wrote the optional ones it is not
+                # told about (event dates on 0 of 390 facts, 252 of 402 with the text).
+                enforce = schema is not None and self._supports_json_mode(scope) and self._enforces_schema()
                 if schema is not None:
-                    schema_msg = f"\n\nYou must respond with valid JSON matching this schema:\n{json.dumps(schema, indent=2, ensure_ascii=False)}"
+                    schema_msg = (
+                        f"\n\n{_SCHEMA_INSTRUCTION}\n{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}"
+                    )
 
                     if call_params["messages"] and call_params["messages"][0].get("role") == "system":
                         first_msg = call_params["messages"][0]
@@ -1377,7 +1397,12 @@ class OpenAICompatibleLLM(LLMInterface):
                         first_msg = call_params["messages"][0]
                         if isinstance(first_msg, dict) and isinstance(first_msg.get("content"), str):
                             first_msg["content"] = schema_msg + "\n\n" + first_msg["content"]
-                if self._supports_json_mode():
+                if enforce:
+                    call_params["response_format"] = {
+                        "type": "json_schema",
+                        "json_schema": {"name": "response", "strict": False, "schema": schema},
+                    }
+                elif self._supports_json_mode(scope):
                     call_params["messages"] = _ensure_json_word_in_user_message(call_params["messages"])
                     call_params["response_format"] = {"type": "json_object"}
 
@@ -1404,6 +1429,7 @@ class OpenAICompatibleLLM(LLMInterface):
         last_exception = None
 
         for attempt in range(max_retries + 1):
+            attempt_started = time.perf_counter()
             # Surface attempt count in worker stage so JSON-schema retry loops
             # are visible from logs (small models on strict structured output
             # often loop here). Cheap no-op outside worker context.
@@ -1426,6 +1452,7 @@ class OpenAICompatibleLLM(LLMInterface):
                         provider=self.provider,
                         model=self.model,
                         scope=scope,
+                        response_format=response_format,
                     )
 
                     # Strip reasoning model thinking tags (closed and unclosed).
@@ -1492,7 +1519,7 @@ class OpenAICompatibleLLM(LLMInterface):
                     if skip_validation:
                         result = json_data
                     else:
-                        result = response_format.model_validate(json_data)
+                        result = validate_reply(response_format, json_data)
                 else:
                     async with attempt_context() if attempt_context is not None else nullcontext():
                         set_stage(f"llm.{self.provider}.{scope}.attempt={attempt + 1}/{max_retries + 1}")
@@ -1505,6 +1532,7 @@ class OpenAICompatibleLLM(LLMInterface):
                         provider=self.provider,
                         model=self.model,
                         scope=scope,
+                        response_format=response_format,
                     )
 
                     # Free-form (non-structured) output also leaks reasoning tags:
@@ -1593,6 +1621,14 @@ class OpenAICompatibleLLM(LLMInterface):
                 )
                 logger.warning(f"Connection error (HTTP {status_code}), attempt {attempt + 1}: {describe_llm_error(e)}")
                 if attempt < max_retries:
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
+                    )
                     backoff = min(initial_backoff * (2**attempt), max_backoff)
                     await asyncio.sleep(backoff)
                     continue
@@ -1613,62 +1649,65 @@ class OpenAICompatibleLLM(LLMInterface):
                     e, provider=self.provider, model=self.model, scope=scope, max_backoff=max_backoff
                 )
 
-                # Handle tool_use_failed error - model outputted in tool call format
+                # Groq rejects a reply that makes a native tool call when the request
+                # declared no tools: 400 "Tool choice is none, but model called a tool",
+                # code tool_use_failed, the call in failed_generation. gpt-oss does this
+                # on schema tool turns, which describe functions in the prompt but send
+                # no tools (#6832). Retrying resends the same request and mostly fails
+                # the same way, so read the call from the error, as native_call_reply
+                # reads one from a reply that arrived (#6520).
+                # The openai SDK unwraps the top-level "error" key into e.body; the old
+                # check read e.body["error"] and so never fired. It also built an
+                # {"actions": [...]} shape no tool turn's schema has since asked for.
                 if e.status_code == 400 and response_format is not None:
                     try:
-                        error_body = e.body if hasattr(e, "body") else {}
-                        if isinstance(error_body, dict):
-                            error_info: dict[str, Any] = error_body.get("error") or {}
-                            if error_info.get("code") == "tool_use_failed":
-                                failed_gen = error_info.get("failed_generation", "")
-                                if failed_gen:
-                                    # Parse tool call format and convert to expected format
-                                    tool_call = json.loads(failed_gen)
-                                    tool_name = tool_call.get("name", "")
-                                    tool_args = tool_call.get("arguments", {})
-                                    converted = {"actions": [{"tool": tool_name, **tool_args}]}
-                                    if skip_validation:
-                                        result = converted
-                                    else:
-                                        result = response_format.model_validate(converted)
+                        body: Any = e.body if isinstance(e.body, dict) else {}
+                        failed_gen = body.get("failed_generation") if body.get("code") == "tool_use_failed" else None
+                        native = (
+                            native_call_reply(response_format, [{"function": json.loads(failed_gen)}])
+                            if failed_gen
+                            else None
+                        )
+                        if native is not None:
+                            result = json.loads(native)
 
-                                    # Record metrics
-                                    duration = time.perf_counter() - start_time
-                                    metrics = get_metrics_collector()
-                                    metrics.record_llm_call(
-                                        provider=self.provider,
-                                        model=self.model,
-                                        scope=scope,
-                                        duration=duration,
-                                        input_tokens=0,
-                                        output_tokens=0,
-                                        success=True,
-                                    )
-                                    # A recovered call is a successful one: the wrapper
-                                    # will not trace it, so record the span here (#5381).
-                                    try:
-                                        from hindsight_api.tracing import _serialize_for_span, get_span_recorder
+                            # Record metrics
+                            duration = time.perf_counter() - start_time
+                            metrics = get_metrics_collector()
+                            metrics.record_llm_call(
+                                provider=self.provider,
+                                model=self.model,
+                                scope=scope,
+                                duration=duration,
+                                input_tokens=0,
+                                output_tokens=0,
+                                success=True,
+                            )
+                            # A recovered call is a successful one: the wrapper
+                            # will not trace it, so record the span here (#5381).
+                            try:
+                                from hindsight_api.tracing import _serialize_for_span, get_span_recorder
 
-                                        get_span_recorder().record_llm_call(
-                                            provider=self.provider,
-                                            model=self.model,
-                                            scope=scope,
-                                            messages=messages,
-                                            response_content=_serialize_for_span(result),
-                                            input_tokens=0,
-                                            output_tokens=0,
-                                            duration=duration,
-                                            finish_reason=None,
-                                            error=None,
-                                        )
-                                    except Exception:
-                                        logger.debug("Span recording failed", exc_info=True)
-                                    return LLMCallResult(
-                                        content=result,
-                                        usage=TokenUsage(input_tokens=0, output_tokens=0, total_tokens=0),
-                                    )
-                    except (json.JSONDecodeError, KeyError, TypeError):
-                        pass  # Failed to parse tool_use_failed, continue with normal retry
+                                get_span_recorder().record_llm_call(
+                                    provider=self.provider,
+                                    model=self.model,
+                                    scope=scope,
+                                    messages=messages,
+                                    response_content=_serialize_for_span(result),
+                                    input_tokens=0,
+                                    output_tokens=0,
+                                    duration=duration,
+                                    finish_reason=None,
+                                    error=None,
+                                )
+                            except Exception:
+                                logger.debug("Span recording failed", exc_info=True)
+                            return LLMCallResult(
+                                content=result,
+                                usage=TokenUsage(input_tokens=0, output_tokens=0, total_tokens=0),
+                            )
+                    except (json.JSONDecodeError, AttributeError, TypeError):
+                        pass  # An unreadable failed_generation: retry as for any other 400
 
                 last_exception = e
                 if attempt < max_retries:
@@ -1692,7 +1731,7 @@ class OpenAICompatibleLLM(LLMInterface):
                         scope=scope,
                         messages=messages,
                         error=e,
-                        started=start_time,
+                        started=attempt_started,
                     )
                     logger.warning(
                         f"Provider response error ({self.provider}/{self.model}, scope={scope}, "
@@ -1713,330 +1752,6 @@ class OpenAICompatibleLLM(LLMInterface):
         if last_exception:
             raise last_exception
         raise RuntimeError("LLM call failed after all retries with no exception captured")
-
-    async def call_with_tools(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
-        max_completion_tokens: int | None = None,
-        temperature: float | None = None,
-        scope: str = "tools",
-        max_retries: int = 5,
-        initial_backoff: float = 1.0,
-        max_backoff: float = 30.0,
-        tool_choice: LLMToolChoice = LLM_TOOL_CHOICE_AUTO,
-        attempt_context: Callable[[], AbstractAsyncContextManager[None]] | None = None,
-    ) -> LLMToolCallResult:
-        """
-        Make an LLM API call with tool/function calling support.
-
-        Args:
-            messages: List of message dicts. Can include tool results with role='tool'.
-            tools: List of tool definitions in OpenAI format.
-            max_completion_tokens: Maximum tokens in response.
-            temperature: Sampling temperature (0.0-2.0).
-            scope: Scope identifier for tracking.
-            max_retries: Maximum retry attempts.
-            initial_backoff: Initial backoff time in seconds.
-            max_backoff: Maximum backoff time in seconds.
-            tool_choice: Canonical tool-selection policy.
-
-        Returns:
-            LLMToolCallResult with content and/or tool_calls.
-        """
-        start_time = time.perf_counter()
-
-        request_tool_choice: str | None
-        if tool_choice.mode is LLMToolChoiceMode.NAMED:
-            forced_name = tool_choice.selected_function_name
-            filtered = [tool for tool in tools if tool.get("function", {}).get("name") == forced_name]
-            if len(filtered) != 1:
-                raise ValueError(
-                    f"Named tool_choice must reference exactly one declared tool; "
-                    f"found {len(filtered)} definitions for {forced_name!r}"
-                )
-            tools = filtered
-            request_tool_choice = LLMToolChoiceMode.REQUIRED.value
-        elif tool_choice.mode is LLMToolChoiceMode.AUTO:
-            request_tool_choice = None
-        else:
-            request_tool_choice = tool_choice.mode.value
-
-        # DeepSeek accepts tool calls but rejects explicit required/named
-        # tool_choice values. The tools list has already been narrowed for
-        # forced calls, so omitting tool_choice preserves the practical behavior.
-        if "deepseek" in self.model.lower() and tool_choice.mode is not LLMToolChoiceMode.AUTO:
-            request_tool_choice = None
-
-        # Meta and Z.AI (direct or via a gateway) reject any tool_choice other than
-        # "auto" outright (HTTP 400), so the field has to come off the request entirely. A named choice has already been
-        # narrowed to a single tool above, so the call stays practically forced under
-        # auto — the same reasoning as the DeepSeek branch. NOTE: "none" cannot be
-        # expressed this way and would become "auto"; no caller on this path uses it
-        # (only the gemini / claude-code / cursor / github-copilot providers handle NONE), so
-        # it is left rather than given an untested tools-stripping branch.
-        if self._rejects_non_auto_tool_choice() and tool_choice.mode is not LLMToolChoiceMode.AUTO:
-            request_tool_choice = None
-
-        # LM Studio and Ollama silently drop tool_choice="required", returning an
-        # empty tool_calls array instead of forcing a call (#1563/#1179).
-        # Downgrade to auto (None) so the model still gets to call a tool. Named
-        # tool_choice dicts were already normalized to "required" + a single
-        # filtered tool above, so the call stays practically forced even under
-        # auto. Generic OpenAI-compatible endpoints retain the canonical
-        # ``required`` contract regardless of whether they use a custom base URL.
-        if request_tool_choice == LLMToolChoiceMode.REQUIRED.value and self._drops_tool_choice_required():
-            request_tool_choice = None
-
-        # DeepSeek tool-call replies can carry provider-specific reasoning_content.
-        # The normalized tool result does not retain it, but replaying assistant
-        # tool_calls without the field can trigger a 400. DeepSeek accepts an
-        # empty-string fallback, matching the provider's history-replay contract.
-        if "deepseek" in self.model.lower():
-            normalized_messages: list[dict[str, Any]] = []
-            for msg in messages:
-                if msg.get("role") == "assistant" and msg.get("tool_calls") and "reasoning_content" not in msg:
-                    normalized_msg = dict(msg)
-                    normalized_msg["reasoning_content"] = ""
-                    normalized_messages.append(normalized_msg)
-                else:
-                    normalized_messages.append(msg)
-            messages = normalized_messages
-
-        # Build call parameters
-        call_params: dict[str, Any] = {
-            "model": self.model,
-            "messages": messages,
-            "tools": tools,
-        }
-        if request_tool_choice is not None:
-            call_params["tool_choice"] = request_tool_choice
-
-        if max_completion_tokens is not None:
-            call_params[self._max_tokens_param_name()] = max_completion_tokens
-        if temperature is not None and not self._supports_reasoning_model():
-            # MiniMax requires temperature in (0.0, 1.0] — clamp accordingly
-            if self.provider == "minimax":
-                temperature = max(0.01, min(temperature, 1.0))
-            call_params["temperature"] = temperature
-
-        # Set reasoning_effort for reasoning models, matching call(). Omitting it
-        # here is not a neutral default: OpenAI rejects function tools on a
-        # reasoning model unless reasoning_effort is present and set to "none",
-        # so leaving it out fails exactly like sending an unsupported value.
-        if self._sends_reasoning_effort():
-            call_params["reasoning_effort"] = self.reasoning_effort
-
-        # Provider-specific parameters. Note for Ollama: unlike call(), this path
-        # has no native /api/chat equivalent here, so a configured ollama_num_ctx
-        # cannot reach the server — the OpenAI-compatible endpoint has no field for
-        # it and sending one under "options" is silently dropped (issue #3599).
-        # Porting tool calls to the native API means translating the tool-call
-        # request and response shapes both ways, so it is deliberately not done.
-        extra_body: dict[str, Any] = {**self._config_extra_body}
-        self._apply_provider_extra_body_defaults(extra_body)
-        if self.provider == "openai" and self.openai_service_tier:
-            call_params["service_tier"] = self.openai_service_tier
-        if self.provider == "groq":
-            call_params["seed"] = DEFAULT_LLM_SEED
-        if extra_body:
-            call_params["extra_body"] = extra_body
-
-        apply_bank_attribution(call_params)
-        apply_cache_affinity(call_params, self._cache_affinity)
-        apply_opencode_session(call_params, base_url=self.base_url)
-
-        last_exception = None
-
-        # Mutable budget rather than a fixed range: the reasoning_effort repair below
-        # grants one extra attempt, since it changes the request instead of retrying it.
-        attempts_allowed = max_retries + 1
-        attempt = -1
-        while (attempt := attempt + 1) < attempts_allowed:
-            try:
-                async with attempt_context() if attempt_context is not None else nullcontext():
-                    set_stage(f"llm.{self.provider}.tools.attempt={attempt + 1}/{attempts_allowed}")
-                    response = await asyncio.wait_for(
-                        self._request_client().chat.completions.create(**call_params), timeout=self.timeout
-                    )
-                    stash_response_usage(_usage_from_openai_response(response))
-
-                choice = _first_choice_or_error(response, provider=self.provider, model=self.model, scope=scope)
-                message = choice.message
-                finish_reason = choice.finish_reason
-
-                # Extract tool calls if present
-                tool_calls: list[LLMToolCall] = []
-                if message.tool_calls:
-                    for tc in message.tool_calls:
-                        try:
-                            args = json.loads(tc.function.arguments) if tc.function.arguments else {}
-                        except json.JSONDecodeError:
-                            args = {"_raw": tc.function.arguments}
-                        tool_calls.append(LLMToolCall(id=tc.id, name=tc.function.name, arguments=args))
-
-                content = message.content
-
-                # Record metrics
-                duration = time.perf_counter() - start_time
-                # See ``visible_token_usage``: ``output_tokens`` is visible-only,
-                # with reasoning surfaced separately in ``thoughts_tokens``.
-                token_counts = visible_token_usage(response)
-                input_tokens = token_counts.input_tokens
-                output_tokens = token_counts.output_tokens
-                cached_tokens = token_counts.cached_tokens
-                thoughts_tokens = token_counts.thoughts_tokens
-
-                # See ``call()``: record the reasoning and cached counts too, so no
-                # billed token is dropped from the metrics counters.
-                metrics = get_metrics_collector()
-                metrics.record_llm_call(
-                    provider=self.provider,
-                    model=self.model,
-                    scope=scope,
-                    duration=duration,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    success=True,
-                    cached_input_tokens=cached_tokens,
-                    thoughts_tokens=thoughts_tokens,
-                )
-
-                # Record OpenTelemetry span
-                from hindsight_api.tracing import get_span_recorder
-
-                span_recorder = get_span_recorder()
-                # Convert LLMToolCall objects to dicts for span recording
-                tool_calls_dict = (
-                    [{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in tool_calls]
-                    if tool_calls
-                    else None
-                )
-                span_recorder.record_llm_call(
-                    provider=self.provider,
-                    model=self.model,
-                    scope=scope,
-                    messages=messages,
-                    response_content=content,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    duration=duration,
-                    finish_reason=finish_reason,
-                    error=None,
-                    tool_calls=tool_calls_dict,
-                    cached_tokens=cached_tokens,
-                    thoughts_tokens=thoughts_tokens,
-                    served_by=_served_by(response),
-                )
-
-                return LLMToolCallResult(
-                    content=content,
-                    tool_calls=tool_calls,
-                    finish_reason=finish_reason,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    cached_tokens=cached_tokens,
-                    thoughts_tokens=thoughts_tokens,
-                )
-
-            except (APIConnectionError, TimeoutError) as e:
-                last_exception = e
-                status_code = getattr(e, "status_code", None) or getattr(
-                    getattr(e, "response", None), "status_code", None
-                )
-                if attempt + 1 < attempts_allowed:
-                    logger.warning(
-                        f"Connection error in tool call ({self.provider}/{self.model}, scope={scope}, "
-                        f"attempt {attempt + 1}/{attempts_allowed}, HTTP {status_code}): {describe_llm_error(e)}"
-                    )
-                    await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
-                    continue
-                logger.error(
-                    f"Connection error in tool call after {attempts_allowed} attempts "
-                    f"({self.provider}/{self.model}, scope={scope}): {describe_llm_error(e)}"
-                )
-                raise
-
-            except APIStatusError as e:
-                if e.status_code in (401, 403):
-                    logger.error(
-                        f"Auth error in tool call (HTTP {e.status_code}, {self.provider}/{self.model}), "
-                        f"not retrying: {_summarize_status_error(e)}"
-                    )
-                    raise
-
-                # Diagnostic dump (opt-in) of the exact request behind any 4xx.
-                dump_request_on_4xx(scope=scope, provider=self.provider, model=self.model, err=e, request=call_params)
-
-                _raise_provider_quota_defer(
-                    e, provider=self.provider, model=self.model, scope=scope, max_backoff=max_backoff
-                )
-
-                last_exception = e
-
-                # Apply the remedy the API just named, once, and retry immediately
-                # (no backoff -- nothing is overloaded, the request shape was wrong).
-                if call_params.get("reasoning_effort") != "none" and _asks_for_reasoning_effort_none(e):
-                    logger.warning(
-                        f"{self.provider}/{self.model} rejects function tools unless reasoning_effort "
-                        f'is "none"; retrying with it (scope={scope}). Set '
-                        "HINDSIGHT_API_LLM_PROVIDER=openai-responses to keep reasoning on the tool path."
-                    )
-                    call_params["reasoning_effort"] = "none"
-                    attempts_allowed += 1
-                    continue
-                if "tool_choice" in call_params and _rejects_tool_choice(e):
-                    # Same downgrade as the static Meta/Z.AI branch above: a named
-                    # choice was already narrowed to its one tool, so "auto" keeps
-                    # the call practically forced.
-                    logger.warning(
-                        f"{self.provider}/{self.model} rejected tool_choice={call_params['tool_choice']!r}; "
-                        f"retrying with auto (scope={scope}): {_summarize_status_error(e)}"
-                    )
-                    del call_params["tool_choice"]
-                    attempts_allowed += 1
-                    continue
-
-                if attempt + 1 < attempts_allowed:
-                    logger.warning(
-                        f"APIStatusError in tool call ({self.provider}/{self.model}, scope={scope}, "
-                        f"attempt {attempt + 1}/{attempts_allowed}): {_summarize_status_error(e)}"
-                    )
-                    await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
-                    continue
-                logger.error(
-                    f"API error in tool call after {attempts_allowed} attempts "
-                    f"({self.provider}/{self.model}, scope={scope}): {_summarize_status_error(e)}"
-                )
-                raise
-            except ProviderResponseError as e:
-                last_exception = e
-                if e.retryable and attempt + 1 < attempts_allowed:
-                    record_retried_attempt(
-                        provider=self.provider,
-                        model=self.model,
-                        scope=scope,
-                        messages=messages,
-                        error=e,
-                        started=start_time,
-                    )
-                    logger.warning(
-                        f"Provider response error in tool call ({self.provider}/{self.model}, scope={scope}, "
-                        f"attempt {attempt + 1}/{attempts_allowed}): {e}"
-                    )
-                    await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
-                    continue
-                logger.error(
-                    f"Provider response error in tool call after {attempt + 1} attempts "
-                    f"({self.provider}/{self.model}, scope={scope}): {e}"
-                )
-                raise
-            except Exception:
-                raise
-
-        if last_exception:
-            raise last_exception
-        raise RuntimeError("Tool call failed after all retries")
 
     async def _call_ollama_native(
         self,
@@ -2119,6 +1834,7 @@ class OpenAICompatibleLLM(LLMInterface):
 
         session = self._ollama_http.get()
         for attempt in range(max_retries + 1):
+            attempt_started = time.perf_counter()
             try:
                 async with attempt_context() if attempt_context is not None else nullcontext():
                     set_stage(f"llm.ollama_native.{scope}.attempt={attempt + 1}/{max_retries + 1}")
@@ -2140,6 +1856,8 @@ class OpenAICompatibleLLM(LLMInterface):
                     )
                 )
                 content = result.get("message", {}).get("content", "")
+                if not content:
+                    content = native_call_reply(response_format, result.get("message", {}).get("tool_calls")) or ""
 
                 # Same case as the OpenAI-compatible path, different key: Ollama
                 # reports a token cap as done_reason "length". Raised ahead of the
@@ -2242,7 +1960,7 @@ class OpenAICompatibleLLM(LLMInterface):
                 elif skip_validation:
                     validated_result = json_data
                 else:
-                    validated_result = response_format.model_validate(json_data)
+                    validated_result = validate_reply(response_format, json_data)
 
                 # Record trace span. The native path carries every Ollama
                 # structured call and, once num_ctx is set, the free-form ones
@@ -2278,7 +1996,7 @@ class OpenAICompatibleLLM(LLMInterface):
                         scope=scope,
                         messages=messages,
                         error=e,
-                        started=start_time,
+                        started=attempt_started,
                     )
                     logger.warning(f"Ollama response error (attempt {attempt + 1}/{max_retries + 1}): {e}")
                     backoff = min(initial_backoff * (2**attempt), max_backoff)
@@ -2304,6 +2022,14 @@ class OpenAICompatibleLLM(LLMInterface):
                 last_exception = e
                 if attempt < max_retries:
                     logger.warning(f"Ollama connection error (attempt {attempt + 1}/{max_retries + 1}): {e}")
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
+                    )
                     backoff = min(initial_backoff * (2**attempt), max_backoff)
                     await asyncio.sleep(backoff)
                     continue
@@ -2324,11 +2050,28 @@ class OpenAICompatibleLLM(LLMInterface):
             raise last_exception
         raise RuntimeError("Ollama call failed after all retries")
 
-    def _supports_json_mode(self) -> bool:
+    def _supports_strict_schema(self) -> bool:
+        """Whether the backend accepts a strict ``json_schema`` response_format.
+
+        DeepSeek answers it with HTTP 400 "This response_format type is unavailable now"
+        and takes only ``json_object``. Every reflect turn asks for a strict schema, so
+        sending it there failed every turn.
+        """
+        return self.provider != "deepseek"
+
+    def _enforces_schema(self) -> bool:
+        """Whether the soft path asks the backend to enforce the schema rather than json_object."""
+        from hindsight_api.config import get_config
+
+        return get_config().llm_openai_compatible_enforce_schema
+
+    def _supports_json_mode(self, scope: str) -> bool:
         """Whether to send ``json_object`` on the soft path, or the schema in the prompt only."""
         from hindsight_api.config import get_config
 
         config = get_config()
+        if scope.startswith("retain") and config.retain_llm_openai_compatible_json_mode is not None:
+            return config.retain_llm_openai_compatible_json_mode
         if config.llm_openai_compatible_json_mode is not None:
             return config.llm_openai_compatible_json_mode
         if self.provider == "llamacpp":
@@ -2356,137 +2099,76 @@ class OpenAICompatibleLLM(LLMInterface):
         # Only OpenAI and Groq support batch API
         return self.provider in ("openai", "groq")
 
-    async def submit_batch(
-        self,
-        requests: list[dict[str, Any]],
-        # The SDK's own literals: batch creation accepts exactly these, and a plain `str` here
-        # let a typo reach the API as a runtime error instead of failing at the call site.
-        endpoint: Literal["/v1/responses", "/v1/chat/completions", "/v1/embeddings", "/v1/completions"] = (
-            "/v1/chat/completions"
-        ),
-        completion_window: Literal["24h"] = "24h",
-    ) -> dict[str, Any]:
-        """
-        Submit a batch of requests to OpenAI/Groq Batch API.
-
-        Args:
-            requests: List of request dicts with custom_id, method, url, body
-            endpoint: API endpoint (e.g., "/v1/chat/completions")
-            completion_window: Completion window (e.g., "24h")
-
-        Returns:
-            Dict with batch metadata including batch_id
-
-        Raises:
-            NotImplementedError: If provider doesn't support batch API
-        """
+    async def submit_batch(self, requests: list[BatchRequest]) -> BatchSubmission:
+        """Upload the requests as a JSONL file and create an OpenAI/Groq batch over it."""
         if not await self.supports_batch_api():
             raise NotImplementedError(f"Batch API not supported for provider: {self.provider}")
 
         logger.info(f"Submitting batch with {len(requests)} requests to {self.provider}")
 
-        # Format requests as JSONL
-        jsonl_content = "\n".join(json.dumps(req, ensure_ascii=False) for req in requests)
-
-        # Upload file to provider (wrap in BytesIO with filename)
+        jsonl_content = "\n".join(
+            json.dumps(
+                {"custom_id": req.custom_id, "method": "POST", "url": OPENAI_BATCH_ENDPOINT, "body": req.body},
+                ensure_ascii=False,
+            )
+            for req in requests
+        )
         file_bytes = io.BytesIO(jsonl_content.encode("utf-8"))
         file_bytes.name = "batch_input.jsonl"  # OpenAI SDK needs a filename
 
-        file_response = await self._client.files.create(
-            file=file_bytes,
-            purpose="batch",
-        )
-
+        file_response = await self._client.files.create(file=file_bytes, purpose="batch")
         logger.debug(f"Uploaded batch file: {file_response.id}")
 
-        # Create batch
         batch_response = await self._client.batches.create(
             input_file_id=file_response.id,
-            endpoint=endpoint,
-            completion_window=completion_window,
+            endpoint=OPENAI_BATCH_ENDPOINT,
+            completion_window="24h",
+        )
+        logger.info(f"Batch submitted: {batch_response.id}, status={batch_response.status}")
+        return BatchSubmission(batch_id=batch_response.id, status=batch_response.status)
+
+    async def get_batch_status(self, batch_id: str) -> BatchStatus:
+        """Get the status of an OpenAI/Groq batch."""
+        if not await self.supports_batch_api():
+            raise NotImplementedError(f"Batch API not supported for provider: {self.provider}")
+
+        batch = await self._client.batches.retrieve(batch_id)
+        counts = batch.request_counts
+        return BatchStatus(
+            batch_id=batch.id,
+            status=batch.status,
+            request_counts=BatchRequestCounts(
+                total=counts.total if counts else 0,
+                completed=counts.completed if counts else 0,
+                failed=counts.failed if counts else 0,
+            ),
+            error=str(batch.errors) if batch.errors else None,
         )
 
-        logger.info(f"Batch submitted: {batch_response.id}, status={batch_response.status}")
-
-        return {
-            "batch_id": batch_response.id,
-            "status": batch_response.status,
-            "input_file_id": file_response.id,
-            "created_at": batch_response.created_at,
-            "request_count": len(requests),
-        }
-
-    async def get_batch_status(self, batch_id: str) -> dict[str, Any]:
-        """
-        Get the status of a batch job.
-
-        Args:
-            batch_id: Batch identifier
-
-        Returns:
-            Dict with status info (batch_id, status, completed_at, etc.)
-        """
+    async def retrieve_batch_results(self, batch_id: str) -> list[BatchResult]:
+        """Download a completed OpenAI/Groq batch's output file."""
         if not await self.supports_batch_api():
             raise NotImplementedError(f"Batch API not supported for provider: {self.provider}")
 
         batch = await self._client.batches.retrieve(batch_id)
-
-        result = {
-            "batch_id": batch.id,
-            "status": batch.status,
-            "created_at": batch.created_at,
-            "request_counts": {
-                "total": batch.request_counts.total if batch.request_counts else 0,
-                "completed": batch.request_counts.completed if batch.request_counts else 0,
-                "failed": batch.request_counts.failed if batch.request_counts else 0,
-            },
-        }
-
-        if batch.completed_at:
-            result["completed_at"] = batch.completed_at
-        if batch.output_file_id:
-            result["output_file_id"] = batch.output_file_id
-        if batch.error_file_id:
-            result["error_file_id"] = batch.error_file_id
-        if batch.errors:
-            result["errors"] = batch.errors
-
-        return result
-
-    async def retrieve_batch_results(self, batch_id: str) -> list[dict[str, Any]]:
-        """
-        Retrieve completed batch results.
-
-        Args:
-            batch_id: Batch identifier
-
-        Returns:
-            List of result dicts (one per request, matched by custom_id)
-        """
-        if not await self.supports_batch_api():
-            raise NotImplementedError(f"Batch API not supported for provider: {self.provider}")
-
-        # Get batch status
-        batch = await self._client.batches.retrieve(batch_id)
-
         if batch.status != "completed":
             raise ValueError(f"Batch {batch_id} is not completed yet (status: {batch.status})")
-
         if not batch.output_file_id:
             raise ValueError(f"Batch {batch_id} has no output file")
 
-        # Download results file
         logger.debug(f"Downloading results for batch {batch_id} from file {batch.output_file_id}")
         file_content = await self._client.files.content(batch.output_file_id)
 
-        # Parse JSONL results
         results = []
         for line in file_content.text.strip().split("\n"):
             if line:
-                results.append(json.loads(line))
+                entry = json.loads(line)
+                response = entry.get("response") or {}
+                results.append(
+                    batch_result_from_chat_completion(entry["custom_id"], response.get("body"), entry.get("error"))
+                )
 
         logger.info(f"Retrieved {len(results)} results for batch {batch_id}")
-
         return results
 
     async def cleanup(self) -> None:

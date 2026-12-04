@@ -9,9 +9,8 @@ attempt. The status code decides now: 408/409/429/5xx retry, other 4xx fail fast
 import litellm
 import pytest
 
+from hindsight_api.engine.llm_interface import ProviderContentPolicyError
 from hindsight_api.engine.providers.litellm_llm import LiteLLMLLM
-
-_TOOLS = [{"type": "function", "function": {"name": "noop", "parameters": {"type": "object", "properties": {}}}}]
 
 
 def _bedrock_503() -> Exception:
@@ -32,7 +31,7 @@ def _bad_request_400() -> Exception:
     return litellm.BadRequestError(message="max_tokens exceeds the model limit", llm_provider="bedrock", model="m")
 
 
-async def _attempts(monkeypatch: pytest.MonkeyPatch, error: Exception, *, tools: bool) -> int:
+async def _attempts(monkeypatch: pytest.MonkeyPatch, error: Exception) -> int:
     provider = LiteLLMLLM(provider="litellm", api_key="unused", base_url="http://localhost:0/v1", model="m")
     calls = 0
 
@@ -44,17 +43,29 @@ async def _attempts(monkeypatch: pytest.MonkeyPatch, error: Exception, *, tools:
     monkeypatch.setattr(provider, "_acompletion", _fail)
     messages = [{"role": "user", "content": "hi"}]
     with pytest.raises(type(error)):
-        if tools:
-            await provider.call_with_tools(messages=messages, tools=_TOOLS, max_retries=2, initial_backoff=0.0)
-        else:
-            await provider.call(messages=messages, max_retries=2, initial_backoff=0.0)
+        await provider.call(messages=messages, max_retries=2, initial_backoff=0.0)
     return calls
 
 
-@pytest.mark.parametrize("tools", [False, True])
 @pytest.mark.parametrize(
     ("make_error", "expected_attempts"),
     [(_bedrock_503, 3), (_auth_401, 1), (_bad_request_400, 1)],
 )
-async def test_retry_follows_status_code(monkeypatch, make_error, expected_attempts, tools):
-    assert await _attempts(monkeypatch, make_error(), tools=tools) == expected_attempts
+async def test_retry_follows_status_code(monkeypatch, make_error, expected_attempts):
+    assert await _attempts(monkeypatch, make_error()) == expected_attempts
+
+
+async def test_a_content_filter_block_is_a_refusal_sent_once(monkeypatch):
+    """#6503: an empty content_filter answer is permanent, so it is not retried."""
+    provider = LiteLLMLLM(provider="litellm", api_key="unused", base_url="http://localhost:0/v1", model="m")
+    calls = 0
+
+    async def _blocked(**kwargs):
+        nonlocal calls
+        calls += 1
+        return litellm.ModelResponse(choices=[{"message": {"content": None}, "finish_reason": "content_filter"}])
+
+    monkeypatch.setattr(provider, "_acompletion", _blocked)
+    with pytest.raises(ProviderContentPolicyError):
+        await provider.call(messages=[{"role": "user", "content": "hi"}], max_retries=2, initial_backoff=0.0)
+    assert calls == 1

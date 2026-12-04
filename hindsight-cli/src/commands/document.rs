@@ -1,4 +1,4 @@
-use crate::api::ApiClient;
+use crate::api::{ApiClient, TagChange};
 use crate::output::{self, OutputFormat};
 use crate::ui;
 use anyhow::Result;
@@ -31,6 +31,7 @@ pub fn list(
         query.as_deref(),
         Some(limit),
         Some(offset),
+        None,
         verbose,
     );
 
@@ -144,33 +145,47 @@ fn list_with_date(
     Ok(())
 }
 
-/// Fetch all documents with pagination
+/// Fetch all documents, following `next_cursor` page to page.
+///
+/// It used to step `offset` by 500 only, which made the server re-sort every document before
+/// each page and re-count the bank on every request (#7184). A server older than the cursor
+/// sends no `next_cursor`, so the walk falls back to `offset` there.
 fn fetch_all_documents(
     client: &ApiClient,
     bank_id: &str,
     verbose: bool,
 ) -> Result<Vec<serde_json::Value>> {
+    const LIMIT: i32 = 500;
     let mut all_docs = Vec::new();
+    let mut cursor: Option<String> = None;
     let mut offset = 0;
-    let limit = 500;
 
     loop {
-        let response = client.list_documents(bank_id, None, Some(limit), Some(offset), verbose)?;
-
-        if response.items.is_empty() {
-            break;
-        }
+        let (page_offset, page_cursor) = match &cursor {
+            Some(c) => (None, Some(c.as_str())),
+            None => (Some(offset), None),
+        };
+        let response = client.list_documents(
+            bank_id,
+            None,
+            Some(LIMIT),
+            page_offset,
+            page_cursor,
+            verbose,
+        )?;
 
         for item in &response.items {
             all_docs.push(serde_json::to_value(item)?);
         }
 
-        offset += limit;
-
-        // Check if we've fetched everything
-        if all_docs.len() >= response.total as usize {
+        if let Some(next) = response.next_cursor {
+            cursor = Some(next);
+            continue;
+        }
+        if response.items.len() < LIMIT as usize || all_docs.len() >= response.total as usize {
             break;
         }
+        offset += LIMIT;
     }
 
     Ok(all_docs)
@@ -335,13 +350,19 @@ pub fn update(
     client: &ApiClient,
     bank_id: &str,
     document_id: &str,
-    tags: Option<Vec<String>>,
+    tag_change: TagChange,
     observation_scopes: Option<String>,
     verbose: bool,
     output_format: OutputFormat,
 ) -> Result<()> {
-    if tags.is_none() && observation_scopes.is_none() {
-        anyhow::bail!("At least one of --tags or --observation-scopes must be provided");
+    if tag_change.tags.is_none()
+        && tag_change.add_tags.is_none()
+        && tag_change.remove_tags.is_none()
+        && observation_scopes.is_none()
+    {
+        anyhow::bail!(
+            "At least one of --tags, --add-tags, --remove-tags or --observation-scopes must be provided"
+        );
     }
     let observation_scopes = observation_scopes
         .as_deref()
@@ -354,7 +375,13 @@ pub fn update(
         None
     };
 
-    let response = client.update_document(bank_id, document_id, tags, observation_scopes, verbose);
+    let response = client.update_document(
+        bank_id,
+        document_id,
+        tag_change,
+        observation_scopes,
+        verbose,
+    );
 
     if let Some(mut sp) = spinner {
         sp.finish();

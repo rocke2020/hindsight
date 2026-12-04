@@ -48,10 +48,10 @@ async def clients(scoped_server):
 
 
 @pytest.fixture
-async def shared_bank(clients, llm, bank_id) -> str:
+async def shared_bank(clients, llm, scoped_bank) -> str:
     admin, dan, kate = clients
     await admin.banks.update_bank_config(
-        bank_id,
+        scoped_bank,
         {
             "updates": {
                 "retain_strategies": {
@@ -96,12 +96,12 @@ async def shared_bank(clients, llm, bank_id) -> str:
     llm.on_step("consolidate").returns(consolidation())
 
     await kate.aretain_batch(
-        bank_id=bank_id,
+        bank_id=scoped_bank,
         items=[{"content": KATE_NOTE, "document_id": "kate-sync", "tags": ["user:kate"], "strategy": "rules"}],
     )
-    await dan.aretain(bank_id=bank_id, content=DAN_NOTE, document_id="dan-notes", tags=["user:dan"])
-    await wait_until_settled(admin, bank_id)
-    return bank_id
+    await dan.aretain(bank_id=scoped_bank, content=DAN_NOTE, document_id="dan-notes", tags=["user:dan"])
+    await wait_until_settled(admin, scoped_bank)
+    return scoped_bank
 
 
 async def test_the_label_puts_only_the_rule_in_the_shared_scope(clients, shared_bank):
@@ -161,7 +161,7 @@ async def test_dan_cannot_open_kates_private_memory_by_id(clients, shared_bank):
 
     with pytest.raises(NotFoundException):
         await dan.memory.get_memory(shared_bank, private.id)
-    assert (await dan.memory.get_memory(shared_bank, rule.id))["text"] == RULE
+    assert (await dan.memory.get_memory(shared_bank, rule.id)).text == RULE
 
 
 async def test_dan_can_read_the_rule_but_cannot_change_it(clients, shared_bank):

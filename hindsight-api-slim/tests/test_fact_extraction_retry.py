@@ -9,14 +9,15 @@ BaseException'), which happened when last_error was only set in the
 BadRequestError handler and not for non-dict JSON responses.
 """
 
-from hindsight_api.engine.response_models import LLMCallResult, TokenUsage
-from hindsight_api.engine.retain.fact_extraction import ExtractionPrompt
 import dataclasses
 import json
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+from hindsight_api.engine.response_models import LLMCallResult, TokenUsage
+from hindsight_api.engine.retain.fact_extraction import ExtractionPrompt
 
 
 def test_output_retry_split_preserves_conversation_array_boundaries():
@@ -62,7 +63,7 @@ def test_output_retry_split_divides_single_oversized_turn_content():
 
 
 def test_output_retry_split_returns_none_when_no_progress_possible():
-    """Pathological tiny chunks should be dropped instead of recursively retried."""
+    """Pathological tiny chunks cannot be split further (the caller then fails the retain)."""
     from hindsight_api.engine.retain.fact_extraction import _split_chunk_for_output_retry
 
     assert _split_chunk_for_output_retry("x") is None
@@ -108,8 +109,12 @@ def test_output_retry_split_drops_subchunk_below_minimum_floor():
 
 
 @pytest.mark.asyncio
-async def test_output_too_long_drops_unsplittable_subchunk_without_recursing():
-    """If a chunk cannot be reduced further, auto-split exits gracefully."""
+async def test_output_too_long_on_unsplittable_chunk_raises_without_recursing():
+    """A chunk that overflows the output cap and cannot be split fails the retain.
+
+    Returning [] here committed the document with 0 facts and reported success,
+    losing the content silently (#6129). It must raise, and still not recurse.
+    """
     from hindsight_api.engine.llm_wrapper import OutputTooLongError
     from hindsight_api.engine.retain.fact_extraction import _extract_facts_with_auto_split
 
@@ -120,18 +125,18 @@ async def test_output_too_long_drops_unsplittable_subchunk_without_recursing():
         "hindsight_api.engine.retain.fact_extraction._extract_facts_from_chunk",
         side_effect=OutputTooLongError("too long"),
     ) as extract:
-        facts, usage = await _extract_facts_with_auto_split(
-            chunk="x",
-            chunk_index=0,
-            total_chunks=1,
-            event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
-            context="",
-            llm_config=llm_config,
-            config=config,
-            agent_name="agent",
-        )
+        with pytest.raises(RuntimeError, match="too small to split"):
+            await _extract_facts_with_auto_split(
+                chunk="x",
+                chunk_index=0,
+                total_chunks=1,
+                event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+                context="",
+                llm_config=llm_config,
+                config=config,
+                agent_name="agent",
+            )
 
-    assert facts == []
     assert extract.call_count == 1
 
 
@@ -247,7 +252,8 @@ async def test_top_level_fact_list_is_accepted_without_retry():
 
     assert llm_config.call.call_count == 1
     assert len(facts) == 1
-    assert "Alice visited Paris" in facts[0].fact
+    # The place must reach the stored text, not only the entities (#6129).
+    assert facts[0].fact == "Alice visited Paris | When: 2023 | Where: Paris | Involving: Alice | vacation"
 
 
 @pytest.mark.asyncio
@@ -286,6 +292,8 @@ async def test_missing_facts_key_retries_with_correction():
     assert llm_config.call.call_count == 2
     retry_messages = llm_config.call.call_args_list[1].kwargs["messages"]
     assert retry_messages[-1] == {"role": "user", "content": _ENVELOPE_CORRECTION}
+    # The refused reply is replayed before the correction, so the model sees what it got wrong.
+    assert retry_messages[-2] == {"role": "assistant", "content": json.dumps(wrapped)}
 
 
 @pytest.mark.asyncio
@@ -616,6 +624,41 @@ async def test_zero_retry_budget_performs_single_chunk_extraction_call():
     assert llm_config.call.call_count == 1
     assert "max_retries" not in llm_config.call.call_args.kwargs
     assert len(facts) == 1
+
+
+@pytest.mark.asyncio
+async def test_schema_echo_on_a_chain_is_answered_by_the_fallback_member():
+    """No retry budget and a two-member chain: a reply that copies the JSON schema instead
+    of the facts must reach the fallback member, not fail the document."""
+    from hindsight_api.config import LLMStrategyConfig
+    from hindsight_api.engine.multi_llm import MultiLLMProvider
+    from hindsight_api.engine.retain.fact_extraction import _extract_facts_from_chunk
+
+    config = _make_config(llm_max_retries=3, retain_llm_max_retries=0)
+    echo = {"$defs": {"ExtractedFact": {"properties": {"what": {"type": "string"}}}}, "properties": {}}
+    primary = _make_llm_config(mock_response=echo)
+    fallback = _make_llm_config(
+        mock_response={"facts": [{"what": "Alice visited Paris", "when": "2023", "who": "Alice", "why": "vacation"}]}
+    )
+    chain = MultiLLMProvider([primary, fallback], LLMStrategyConfig(mode="failover"))
+
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
+    ):
+        facts, _usage = await _extract_facts_from_chunk(
+            chunk="Alice visited Paris in 2023.",
+            chunk_index=0,
+            total_chunks=1,
+            event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            context="",
+            llm_config=chain,
+            config=config,
+            agent_name="test-agent",
+        )
+
+    assert [f.fact.split(" | ")[0] for f in facts] == ["Alice visited Paris"]
+    assert (primary.call.call_count, fallback.call.call_count) == (1, 1)
 
 
 @pytest.mark.asyncio

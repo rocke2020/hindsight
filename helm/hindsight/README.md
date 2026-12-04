@@ -68,15 +68,17 @@ helm install hindsight ./helm/hindsight -n hindsight --create-namespace -f value
 |-----------|-------------|---------|
 | `version` | Default image tag for all components | Chart `appVersion` |
 | `api.enabled` | Enable the API component | `true` |
-| `api.image.repository` | API image repository | `ghcr.io/vectorize-io/hindsight-api` |
+| `api.image.repository` | API image repository | `images.hindsight.ai/hindsight-api` |
 | `api.image.tag` | API image tag (defaults to `version`) | - |
 | `api.service.port` | API service port | `8888` |
 | `api.command` | Override the api container command | `[]` (image default) |
 | `api.startupProbe` | Startup probe for the api container; liveness and readiness wait until it passes | `{}` (none) |
 | `api.strategy` | Deployment strategy for the api, e.g. `{type: Recreate}` | `{}` (Kubernetes `RollingUpdate`) |
 | `api.automountServiceAccountToken` | Set `false` to stop mounting the service account token in the api pod | unset (Kubernetes mounts it) |
+| `api.terminationGracePeriodSeconds` | Seconds the api pod gets after SIGTERM to drain and hand back in-flight tasks | `60` |
+| `worker.terminationGracePeriodSeconds` | Seconds a worker pod gets after SIGTERM to drain and hand back in-flight tasks | `60` |
 | `controlPlane.enabled` | Enable the control plane | `true` |
-| `controlPlane.image.repository` | Control plane image repository | `ghcr.io/vectorize-io/hindsight-control-plane` |
+| `controlPlane.image.repository` | Control plane image repository | `images.hindsight.ai/hindsight-control-plane` |
 | `controlPlane.image.tag` | Control plane image tag (defaults to `version`) | - |
 | `controlPlane.service.port` | Control plane service port | `3000` |
 | `postgresql.enabled` | Deploy PostgreSQL as subchart | `true` |

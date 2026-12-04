@@ -19,7 +19,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/vectorize-io/hindsight.git",
+    "url": "https://github.com/hindsightai/hindsight.git",
     "directory": "hindsight-integrations/paperclip"
   },
   "files": [
@@ -36,7 +36,7 @@
     "prepublishOnly": "npm run clean && npm run build"
   },
   "dependencies": {
-    "@paperclipai/plugin-sdk": "^2026.720.0"
+    "@paperclipai/plugin-sdk": "^2026.1023.0"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

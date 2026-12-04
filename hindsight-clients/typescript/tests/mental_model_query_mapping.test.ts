@@ -34,7 +34,7 @@ describe("mental-model query mapping", () => {
       detail: "metadata",
       limit: 25,
       offset: 50,
-      excludeKnowledgePages: true,
+      excludePages: true,
       signal,
     });
 
@@ -47,11 +47,16 @@ describe("mental-model query mapping", () => {
           detail: "metadata",
           limit: 25,
           offset: 50,
-          exclude_knowledge_pages: true,
+          exclude_pages: true,
         },
         signal,
       })
     );
+  });
+
+  test("forwards detail=basic on the list", async () => {
+    await client.listMentalModels("bank-1", { detail: "basic" });
+    expect(mockedList.mock.calls[0][0].query).toEqual({ tags: undefined, detail: "basic" });
   });
 
   test("preserves optionless and tags-only list request shapes", async () => {

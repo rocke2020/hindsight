@@ -1,7 +1,7 @@
 import clsx from 'clsx';
 import React, {useMemo, useState} from 'react';
 import Link from '@docusaurus/Link';
-import useBaseUrl from '@docusaurus/useBaseUrl';
+import useBaseUrl, {useBaseUrlUtils} from '@docusaurus/useBaseUrl';
 import Layout from '@theme/Layout';
 import {usePluginData} from '@docusaurus/useGlobalData';
 import IntegrationsBanner from '@site/src/components/IntegrationsBanner';
@@ -24,7 +24,7 @@ import styles from './index.module.css';
 const FEATURED_IDS = ['coding-agents', 'hermes', 'openclaw'];
 
 const SUBMIT_INTEGRATION_URL =
-  'https://github.com/vectorize-io/hindsight/issues/new?template=feature_request.yml&title=Integration%3A+';
+  'https://github.com/hindsightai/hindsight/issues/new?template=feature_request.yml&title=Integration%3A+';
 
 type IntegrationType = 'official' | 'community';
 
@@ -103,7 +103,7 @@ function IntegrationCard({
 
 export default function IntegrationsHub(): React.ReactElement {
   const [search, setSearch] = useState('');
-  const [selectedType, setSelectedType] = useState<IntegrationType | 'all'>('all');
+  const {withBaseUrl} = useBaseUrlUtils();
 
   // Which integrations have a changelog page, from the same build-time index the /changelog
   // listing uses — so a card grows a Changelog button the release after its first release,
@@ -126,15 +126,14 @@ export default function IntegrationsHub(): React.ReactElement {
   const filtered = useMemo(() => {
     const q = search.toLowerCase().trim();
     return integrations.filter((i) => {
-      if (selectedType !== 'all' && i.type !== selectedType) return false;
       if (q && !i.name.toLowerCase().includes(q) && !i.description.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [integrations, search, selectedType]);
+  }, [integrations, search]);
 
-  // Featured only makes sense on the unfiltered view: once someone searches or filters, pinned
+  // Featured only makes sense on the unfiltered view: once someone searches, pinned
   // cards would sit above results that don't match them and read as noise.
-  const showFeatured = !search.trim() && selectedType === 'all';
+  const showFeatured = !search.trim();
   const featured = useMemo(
     () =>
       FEATURED_IDS.map((id) => integrations.find((i) => i.id === id)).filter(
@@ -149,17 +148,11 @@ export default function IntegrationsHub(): React.ReactElement {
 
   // The individual coding agents are not catalogue entries — one plugin installs all of them — but
   // people search this page for the agent they use, not for the plugin's name, and found nothing.
-  // A card each, pointing at that agent's install section on the plugin page. All official, so the
-  // community filter hides the section rather than showing an empty one.
+  // A card each, pointing at that agent's install section on the plugin page.
   const harnesses = useMemo(() => {
     const q = search.toLowerCase().trim();
-    if (selectedType === 'community') return [];
     return CODING_AGENT_HARNESSES.filter((h) => !q || h.label.toLowerCase().includes(q));
-  }, [search, selectedType]);
-
-  // Counts what the page is showing, harness cards included — searching "Codex" matches no
-  // catalogue entry, and a toolbar reading "0 integrations" above a matching card is just wrong.
-  const resultCount = filtered.length + harnesses.length;
+  }, [search]);
 
   const officialCount = integrations.filter((i) => i.type === 'official').length;
   const communityCount = integrations.filter((i) => i.type === 'community').length;
@@ -203,22 +196,6 @@ export default function IntegrationsHub(): React.ReactElement {
 
       {/* Main content */}
       <div className={styles.page}>
-        <div className={styles.toolbar}>
-          <div className={styles.filterGroup}>
-            {(['all', 'official', 'community'] as const).map((t) => (
-              <button
-                key={t}
-                className={`${styles.filterPill} ${selectedType === t ? styles.filterPillActive : ''}`}
-                onClick={() => setSelectedType(t)}>
-                {t === 'all' ? 'All' : t.charAt(0).toUpperCase() + t.slice(1)}
-              </button>
-            ))}
-          </div>
-          <span className={styles.resultCount}>
-            {resultCount} integration{resultCount !== 1 ? 's' : ''}
-          </span>
-        </div>
-
         {showFeatured && featured.length > 0 && (
           <section className={styles.featuredSection}>
             <h2 className={styles.featuredTitle}>Featured</h2>
@@ -249,7 +226,7 @@ export default function IntegrationsHub(): React.ReactElement {
               {harnesses.map((h) => (
                 <Link key={h.id} to={harnessDocLink(h)} className={styles.harnessCard}>
                   <img
-                    src={harnessIconPath(h)}
+                    src={withBaseUrl(harnessIconPath(h))}
                     alt=""
                     className={styles.compactIcon}
                     aria-hidden
@@ -272,13 +249,15 @@ export default function IntegrationsHub(): React.ReactElement {
         {filtered.length === 0 && harnesses.length === 0 ? (
           <div className={styles.empty}>
             <p>No integrations match your search.</p>
-            <button className={styles.resetButton} onClick={() => { setSearch(''); setSelectedType('all'); }}>
-              Reset filters
+            <button className={styles.resetButton} onClick={() => setSearch('')}>
+              Clear search
             </button>
           </div>
         ) : (
           <div className={styles.groups}>
-            {groupByCategory(rest).map(([category, items]) => (
+            {groupByCategory(
+              rest.map((i) => (i.type === 'community' ? {...i, category: 'community'} : i)),
+            ).map(([category, items]) => (
               <section key={category} className={styles.group}>
                 <h3 className={styles.groupTitle}>
                   {CATEGORY_LABELS[category] ?? category}

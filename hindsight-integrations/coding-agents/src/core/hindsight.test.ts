@@ -3,11 +3,14 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { describeError } from "./log";
 import {
   DEFAULT_MAX_PARALLEL_RETAINS,
   DEFAULT_OBSERVATION_SCOPES,
   HindsightClient,
+  isNoAnswerError,
   ReflectError,
   retryAfterMs,
 } from "./hindsight";
@@ -59,6 +62,31 @@ describe("HindsightClient document-list safety", () => {
     expect(String(fetchMock.mock.calls[1][0])).toBe(
       "http://x/v1/default/banks/shared-bank/documents?tags=source%3Agit&tags_match=all_strict&limit=500&offset=500"
     );
+  });
+
+  it("follows next_cursor instead of stepping offset when the server hands one out", async () => {
+    const client = new HindsightClient({ apiUrl: "http://x", bank: "shared-bank" });
+    const fullPage = (from: number) =>
+      Array.from({ length: 500 }, (_, i) => ({ id: `git:${from + i}` }));
+    const fetchMock = vi.fn(async (_url: string | URL | Request) => {
+      const url = String(_url);
+      if (url.includes("cursor=c2"))
+        return jsonResponse(200, { items: [{ id: "git:1000" }], total: 1001 });
+      if (url.includes("cursor=c1"))
+        return jsonResponse(200, { items: fullPage(500), total: 1001, next_cursor: "c2" });
+      return jsonResponse(200, { items: fullPage(0), total: 1001, next_cursor: "c1" });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const ids = await client.listDocumentIds("source:git", "all_strict");
+
+    expect(ids.size).toBe(1001);
+    const urls = fetchMock.mock.calls.map((call) => String(call[0]));
+    expect(urls).toHaveLength(3);
+    expect(urls[0]).toContain("limit=500&offset=0");
+    expect(urls[1]).toContain("limit=500&cursor=c1");
+    expect(urls[2]).toContain("limit=500&cursor=c2");
+    expect(urls.slice(1).some((u) => u.includes("offset="))).toBe(false);
   });
 
   it("preserves the inclusive all mode for existing callers that do not opt into strict matching", async () => {
@@ -454,11 +482,39 @@ describe("HindsightClient credential refresh", () => {
     return { calls, fetchMock };
   }
 
+  it("keeps the status and server detail in a capped error despite a long query (#6341)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse(400, { detail: "invalid byte sequence for encoding UTF8" }))
+    );
+    const client = new HindsightClient({ apiUrl: "http://x", bank: "b" });
+    const url = `http://x/v1/default/banks/b/search?q=${encodeURIComponent("知识页面".repeat(20))}`;
+    const shown = await client.req("GET", url).then(
+      () => "",
+      (e) => describeError(e)
+    );
+    expect(shown).toContain("400");
+    expect(shown).toContain("invalid byte sequence");
+  });
+
   it("identifies itself with the integration's User-Agent", async () => {
     const { fetchMock } = server(() => undefined);
     await new HindsightClient({ apiUrl: "http://x", bank: "b" }).req("GET", "http://x/thing");
     const ua = new Headers(fetchMock.mock.calls[0][1].headers).get("User-Agent");
     expect(ua).toMatch(/^hindsight-coding-agents\/\d+\.\d+\.\d+/);
+  });
+
+  it("sends the configured extra headers, keeping its own Authorization (#6651)", async () => {
+    const { fetchMock } = server(() => "key");
+    await new HindsightClient({
+      apiUrl: "http://x",
+      bank: "b",
+      apiToken: "key",
+      headers: { "CF-Access-Client-Id": "id.access", authorization: "Bearer other" },
+    }).req("GET", "http://x/thing");
+    const sent = new Headers(fetchMock.mock.calls[0][1].headers);
+    expect(sent.get("CF-Access-Client-Id")).toBe("id.access");
+    expect(sent.get("Authorization")).toBe("Bearer key");
   });
 
   it("recovers from a rotated credential without restarting the host", async () => {
@@ -601,7 +657,7 @@ describe("every memory write goes through the one call site that scopes it", () 
   });
 });
 
-describe("every client-building entrypoint forwards observationScopes", () => {
+describe("every client-building entrypoint forwards observationScopes and apiHeaders", () => {
   const SRC = fileURLToPath(new URL("..", import.meta.url));
 
   function sourceFiles(dir: string, prefix = ""): string[] {
@@ -623,9 +679,60 @@ describe("every client-building entrypoint forwards observationScopes", () => {
     });
     expect(dropped).toEqual([]);
   });
+
+  // recallTags is what keeps another repo's memories out of a shared bank's answers (#4226). A
+  // site that reads (it forwards recallOptions) but drops it answers from the whole bank.
+  it("has no reading client without the configured recallTags", () => {
+    const dropped = sourceFiles(SRC).filter((rel) => {
+      const src = readFileSync(join(SRC, rel), "utf8");
+      return (
+        src.includes("recallOptions: cfg.recallOptions") &&
+        !src.includes("recallTags: resolveRecallTags(")
+      );
+    });
+    expect(dropped).toEqual([]);
+  });
+
+  // A site that drops `headers` fails HARD for its user — behind Cloudflare Access every request
+  // from it is refused at the edge — but only on the one path that forgot (#6651).
+  it("has no client construction without the configured apiHeaders", () => {
+    const dropped = sourceFiles(SRC).filter((rel) => {
+      const src = readFileSync(join(SRC, rel), "utf8");
+      // A call opens its options on the same line; the doc comments that name it write `({...})`.
+      const builds = (src.match(/(new HindsightClient|makeClient)\(\{\n/g) ?? []).length;
+      return builds > 0 && (src.match(/headers: cfg\.apiHeaders/g) ?? []).length < builds;
+    });
+    expect(dropped).toEqual([]);
+  });
 });
 
 describe("HindsightClient.reflect failures", () => {
+  it("disables Bun's socket idle timeout when the request has its own deadline (#6431)", async () => {
+    vi.stubGlobal("Bun", {});
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      jsonResponse(200, { text: "answer" })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new HindsightClient({ apiUrl: "http://x", bank: "b" });
+
+    await expect(client.reflect("why?", { timeoutMs: 900_000 })).resolves.toBe("answer");
+
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ timeout: false });
+    expect(fetchMock.mock.calls[0][1]?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("leaves fetch's own timeout alone outside Bun (#6431)", async () => {
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      jsonResponse(200, { text: "answer" })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new HindsightClient({ apiUrl: "http://x", bank: "b" });
+
+    await expect(client.reflect("why?", { timeoutMs: 900_000 })).resolves.toBe("answer");
+
+    expect(fetchMock.mock.calls[0][1]).not.toHaveProperty("timeout");
+  });
+
   it("keeps the server's error body, not just the status", async () => {
     vi.stubGlobal(
       "fetch",
@@ -697,17 +804,15 @@ describe("HindsightClient.reflect failures", () => {
     );
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const { port } = server.address() as AddressInfo;
-    void globalThis.Headers; // loads Node's undici, which installs the global dispatcher
-    const key = Symbol.for("undici.globalDispatcher.1");
-    const g = globalThis as Record<symbol, unknown>;
-    const original = g[key] as object;
-    const Agent = original.constructor as new (opts: object) => object;
-    g[key] = new Agent({ headersTimeout: 100 });
+    const original = getGlobalDispatcher();
+    const shortHeadersTimeout = new Agent({ headersTimeout: 100 });
+    setGlobalDispatcher(shortHeadersTimeout);
     try {
       const client = new HindsightClient({ apiUrl: `http://127.0.0.1:${port}`, bank: "b" });
       expect(await client.reflect("why?", { timeoutMs: 10_000 })).toBe("late answer");
     } finally {
-      g[key] = original;
+      setGlobalDispatcher(original);
+      await shortHeadersTimeout.close();
       server.close();
     }
   });
@@ -736,6 +841,70 @@ describe("HindsightClient.recallObservations", () => {
       budget: "low",
       include: { entities: null },
     });
+  });
+
+  it("sends recallTags on recall and reflect, over a tags in recallOptions (#4226)", async () => {
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      jsonResponse(200, { text: "a", results: [] })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new HindsightClient({
+      apiUrl: "http://x",
+      bank: "b",
+      recallOptions: { tags: ["other"] },
+      recallTags: ["project:app"],
+      recallTagsMatch: "any_strict",
+    });
+    await client.recallObservations("goal", { timeoutMs: 5_000 });
+    await client.reflect("goal", { timeoutMs: 5_000 });
+    for (const [, init] of fetchMock.mock.calls)
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        tags: ["project:app"],
+        tags_match: "any_strict",
+      });
+  });
+
+  it("sends no tag filter on reflect without recallTags", async () => {
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      jsonResponse(200, { text: "a" })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    await new HindsightClient({ apiUrl: "http://x", bank: "b" }).reflect("goal", {
+      timeoutMs: 5_000,
+    });
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      query: "goal",
+      budget: "high",
+    });
+  });
+
+  it("follows an observation with how many facts back it, when the server sends the count (#5078)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse(200, {
+          results: [
+            { text: "Deploys run from the release branch", proof_count: 4 },
+            { text: "A raw fact", proof_count: null },
+            // A server before #6966 sends no count: the line is exactly what it was.
+            { text: "From an older server" },
+          ],
+        })
+      )
+    );
+
+    const out = await new HindsightClient({ apiUrl: "http://x", bank: "b" }).recallObservations(
+      "goal",
+      {
+        timeoutMs: 5_000,
+      }
+    );
+
+    expect(out).toEqual([
+      "Deploys run from the release branch (sources: 4)",
+      "A raw fact",
+      "From an older server",
+    ]);
   });
 
   it("asks for every fact type when recallOptions sets types to null", async () => {
@@ -869,5 +1038,60 @@ describe("HindsightClient rate-limit patience", () => {
     await settled;
     expect(fetchMock.mock.calls.length).toBeGreaterThan(1);
     expect(fetchMock.mock.calls.length).toBeLessThan(6);
+  });
+});
+
+// #6167/#6553: the page list had no limit of its own, so a server that never answered held the
+// prompt hook for the full connect/request timeout.
+describe("HindsightClient.listPages timeout", () => {
+  it("gives up at its own limit against a server that never answers", async () => {
+    const server = createServer(() => {}); // accepts, never responds
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const client = new HindsightClient({ apiUrl: `http://127.0.0.1:${port}`, bank: "b" });
+      const t0 = Date.now();
+      const err = await client.listPages({ timeoutMs: 200 }).catch((e: unknown) => e);
+      expect(Date.now() - t0).toBeLessThan(2000);
+      expect(isNoAnswerError(err)).toBe(true);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((r) => server.close(r));
+    }
+  });
+
+  it("caps the connect wait at the request's own deadline, at most 5s", async () => {
+    const server = createServer((_q, res) => res.end("{}"));
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const original = getGlobalDispatcher();
+    // Named `Agent`, like Node's own: the client builds connect-capped siblings from its class.
+    const connectTimeouts: unknown[] = [];
+    class RecordingAgent extends Agent {
+      constructor(opts: { connect?: { timeout?: number } } = {}) {
+        super(opts);
+        connectTimeouts.push(opts.connect?.timeout);
+      }
+    }
+    Object.defineProperty(RecordingAgent, "name", { value: "Agent" });
+    setGlobalDispatcher(new RecordingAgent());
+    try {
+      const { port } = server.address() as AddressInfo;
+      const client = new HindsightClient({ apiUrl: `http://127.0.0.1:${port}`, bank: "b" });
+      await client.listPages({ timeoutMs: 1200 });
+      await client.listPages({ timeoutMs: 60_000 });
+      expect(connectTimeouts.slice(1)).toEqual([2000, 5000]);
+    } finally {
+      setGlobalDispatcher(original);
+      server.close();
+    }
+  });
+
+  it("an error answer is not a missing answer", () => {
+    expect(isNoAnswerError(new Error("GET http://h/x -> 500 boom"))).toBe(false);
+    expect(
+      isNoAnswerError(
+        Object.assign(new TypeError("fetch failed"), { cause: { code: "ENOTFOUND" } })
+      )
+    ).toBe(true);
   });
 });

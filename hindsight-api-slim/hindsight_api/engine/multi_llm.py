@@ -37,9 +37,11 @@ paths.
 import logging
 import threading
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from ..config import LLM_STRATEGY_FAILOVER, LLM_STRATEGY_METADATA, LLMStrategyConfig
+from .llm_interface import ProviderRateLimitResetError
 from .llm_wrapper import LLMProvider, OutputTooLongError
 
 if TYPE_CHECKING:
@@ -192,17 +194,38 @@ class MultiLLMProvider:
                 return self._members[route.member]
         return None
 
-    async def _dispatch(self, method_name: str, **kwargs: Any) -> Any:
-        last_exc: BaseException | None = None
+    async def _dispatch(
+        self, method_name: str, accept_reply: Callable[[Any], bool] | None = None, **kwargs: Any
+    ) -> Any:
+        failures: list[BaseException] = []
+        rejected: Any = None
         order = self._member_order()
         for position, idx in enumerate(order):
             member = self._members[idx]
             try:
                 result = await getattr(member, method_name)(**kwargs)
+                if accept_reply is not None and not accept_reply(result):
+                    # A reply the caller cannot use is this member failing this input,
+                    # not the member being down: try the next member, but don't cool this
+                    # one down. Gemma 4 on vLLM, decoding retain unconstrained, sometimes
+                    # answers with the JSON schema from its prompt instead of the facts;
+                    # that is a normal reply to the transport, so without this the chain
+                    # never reaches its fallback and the whole document fails to retain.
+                    remaining = len(order) - position - 1
+                    logger.warning(
+                        "LLM member %d (%s/%s) gave an unusable reply on %s%s",
+                        idx,
+                        member.provider,
+                        member.model,
+                        method_name,
+                        f"; trying next member ({remaining} left)" if remaining else "; no members left",
+                    )
+                    rejected = result
+                    continue
             except BaseException as e:  # noqa: BLE001 - re-raised unless it should fail over
                 if not _should_failover(e):
                     raise
-                last_exc = e
+                failures.append(e)
                 remaining = len(order) - position - 1
                 cooldown = self._cool_down(idx)
                 logger.warning(
@@ -220,12 +243,26 @@ class MultiLLMProvider:
                 self._cooldown_until.pop(idx, None)
                 logger.info("LLM member %d (%s/%s) recovered", idx, member.provider, member.model)
             return result
-        # All members failed; surface the last error (loop ran at least once).
-        assert last_exc is not None
-        raise last_exc
+        # Every member rejected or failed. A rejected reply goes back to the caller, whose
+        # own handling of an unusable reply applies, as it would without a chain.
+        if rejected is not None:
+            return rejected
+        assert failures  # the loop ran at least once
+        # A member that failed without a reset time may work on the next plain retry, so
+        # its error wins. When every member is rate-limited until a known time, raise the
+        # earliest reset: the caller parks the operation until then, and one member is
+        # usable again at that point. Try order must not decide how long we wait.
+        resets = [e for e in failures if isinstance(e, ProviderRateLimitResetError)]
+        if len(resets) < len(failures):
+            raise next(e for e in reversed(failures) if not isinstance(e, ProviderRateLimitResetError))
+        raise min(resets, key=lambda e: e.retry_at)
 
-    async def call(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
-        return await self._dispatch("call", messages=messages, **kwargs)
+    async def call(
+        self, messages: list[dict[str, Any]], accept_reply: Callable[[Any], bool] | None = None, **kwargs: Any
+    ) -> Any:
+        """Call the members in order. ``accept_reply`` lets the caller reject a reply that
+        parsed but is unusable, which then counts as that member failing the input."""
+        return await self._dispatch("call", accept_reply=accept_reply, messages=messages, **kwargs)
 
     async def call_with_tools(
         self,
@@ -233,7 +270,17 @@ class MultiLLMProvider:
         tools: list[dict[str, Any]],
         **kwargs: Any,
     ) -> "LLMToolCallResult":
-        return await self._dispatch("call_with_tools", messages=messages, tools=tools, **kwargs)
+        # A 200 with neither a tool call nor text gives the caller nothing to act on
+        # (Gemini sometimes does this, #6936): try the next member, as for any
+        # unusable reply. Text alone is kept: the caller may answer from it, or read a
+        # call the model wrote out as text (#6520).
+        return await self._dispatch(
+            "call_with_tools",
+            accept_reply=lambda result: bool(result.tool_calls or (result.content or "").strip()),
+            messages=messages,
+            tools=tools,
+            **kwargs,
+        )
 
     # ── lifecycle ────────────────────────────────────────────────────────────────
 

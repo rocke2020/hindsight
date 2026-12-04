@@ -13,7 +13,6 @@ were resolved into ``HindsightConfig`` but never reached the provider, so a conf
 (``LiteLLM call exceeded timeout=120.0s``) and the per-op retry knobs were inert.
 """
 
-from hindsight_api.engine.response_models import LLMCallResult, TokenUsage
 import pytest
 
 from hindsight_api.config import (
@@ -24,6 +23,7 @@ from hindsight_api.config import (
     _resolve_reflect_llm_timeout,
 )
 from hindsight_api.engine.llm_wrapper import LLMConfig
+from hindsight_api.engine.response_models import LLMCallResult, TokenUsage
 
 
 def _mock_llm(**kwargs) -> LLMConfig:
@@ -63,10 +63,11 @@ def test_openai_compatible_provider_impl_receives_timeout():
         ("gemini", {}),
         ("github-copilot", {}),
         ("cursor", {}),
+        ("antigravity", {}),
         ("llamacpp", {}),
     ],
 )
-def test_every_network_provider_receives_the_resolved_timeout(provider, extra, monkeypatch):
+async def test_every_network_provider_receives_the_resolved_timeout(provider, extra, monkeypatch):
     """Every provider carries the resolved timeout, whether or not it uses it (#3898).
 
     Codex had no ``timeout`` at all — the factory never passed one and the class
@@ -84,9 +85,15 @@ def test_every_network_provider_receives_the_resolved_timeout(provider, extra, m
         patch.object(CodexLLM, "_load_codex_refresh_token", return_value=None),
         # The cursor provider resolves its CLI at construction; CI has no cursor-agent.
         patch("hindsight_api.engine.providers.cursor_llm.shutil.which", return_value="/usr/bin/cursor-agent"),
+        patch("hindsight_api.engine.providers.antigravity_llm.shutil.which", return_value="/usr/bin/agy"),
     ):
         llm = LLMConfig(provider=provider, api_key="k", base_url="", model="m", timeout=222.0, **extra)
-    assert llm._provider_impl.timeout == 222.0
+    try:
+        assert llm._provider_impl.timeout == 222.0
+    finally:
+        # github-copilot registers a process-wide shared runtime; an unreleased one is
+        # reused by every later copilot provider and skips its sign-in check (#6114).
+        await llm.cleanup()
 
 
 def test_gemini_uses_the_resolved_timeout_at_the_call_site():
@@ -136,12 +143,17 @@ def test_codex_deadline_falls_back_when_unconfigured():
     assert llm._provider_impl._request_timeout == _DEFAULT_CODEX_TIMEOUT
 
 
-def test_timeout_none_falls_back_to_provider_default():
+def test_timeout_none_falls_back_to_provider_default(monkeypatch):
     """No timeout passed -> provider falls back to its env/DEFAULT_LLM_TIMEOUT default.
 
     Guards against a regression where threading the value would override the
     long-standing default for callers that never configured a timeout.
+
+    The env var is cleared first: the default is read off the config, so a
+    ``HINDSIGHT_API_LLM_TIMEOUT`` from the shell, a ``.env`` or a test that loaded
+    one made this fail only in some runs (#6684).
     """
+    monkeypatch.delenv(ENV_LLM_TIMEOUT, raising=False)
     llm = LLMConfig(provider="litellm", api_key="k", base_url="", model="gpt-4o-mini")
     assert llm._provider_impl.timeout == DEFAULT_LLM_TIMEOUT
 

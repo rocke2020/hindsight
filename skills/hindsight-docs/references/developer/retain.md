@@ -83,7 +83,7 @@ The split is decided by **who is speaking**, not by grammar. A first-person stat
 
 **Describe the speaker in each item's `context`** to steer this correctly. When retaining transcripts or third-party content, a context like *"Customer Maria is speaking"* ensures her first-person statements are stored as `world` facts about Maria rather than mistaken for the agent's own experiences. For the agent's own logs, a context like *"The assistant is speaking"* attributes its first-person statements to the agent as `experience` facts.
 
-**Note:** Observations are consolidated automatically in the background after `retain()` operations complete. This consolidation process synthesizes patterns from new facts into the bank's knowledge base.
+**Note:** Observations are consolidated automatically in the background after `retain()` operations complete. This consolidation process synthesizes patterns from new facts into observations.
 
 ---
 
@@ -267,7 +267,7 @@ not all of them.
 - If that model cannot read images — or if Hindsight cannot tell, which is the
   case for gateway backends serving mixed catalogues — the retain is refused
   with `422` rather than dropping the attachment silently. See
-  [`HINDSIGHT_API_LLM_VISION`](configuration.md#llm-provider).
+  [`HINDSIGHT_API_VLM_VISION`](configuration.md#llm-provider).
 - Batch retain (`HINDSIGHT_API_RETAIN_BATCH_ENABLED`) cannot carry attachments,
   and also refuses with `422`.
 

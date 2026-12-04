@@ -18,7 +18,11 @@ export interface MoltbotPluginAPI {
     handler: (event: any, ctx?: any) => void | Promise<void | PluginPromptHookResult>
   ): void;
   // OpenClaw >= 2026.10: the memory-slot owner's native read runtime. Absent on older hosts.
-  registerMemoryCapability?(capability: { providerRuntime: MemoryProviderRuntime }): void;
+  registerMemoryCapability?(capability: {
+    providerRuntime: MemoryProviderRuntime;
+    /** Agent tools Active Memory's deep-recall turn may call (OpenClaw 2026.11+). */
+    recallToolNames?: readonly string[];
+  }): void;
   // Agent tools. A factory runs per agent run and may return null to offer none.
   registerTool?(
     factory: (ctx: PluginToolContext) => PluginTool[] | null,
@@ -39,6 +43,8 @@ export interface PluginToolContext {
   workspaceDir?: string;
   /** Trusted sender id from the inbound message (set by the runtime, not by tool arguments). */
   requesterSenderId?: string;
+  /** Surface the run was dispatched on ("webchat", "telegram"); Control UI keys carry none. */
+  messageChannel?: string;
 }
 
 export interface PluginToolResult {
@@ -160,7 +166,9 @@ export interface PluginConfig {
   excludeProviders?: string[]; // Message providers to exclude from recall/retain (e.g. ['telegram', 'discord'])
   autoRecall?: boolean; // Auto-recall memories on every prompt (default: true). Set to false when agent has its own recall tool.
   memoryMode?: "hybrid" | "context" | "tools"; // Same as Hermes's memory_mode. 'hybrid' (default): auto-recall plus the hindsight_retain/recall/reflect tools; 'context': auto-recall only, no tools; 'tools': tools only, no auto-recall.
-  allowKnowledgeDelete?: boolean; // Offer hindsight_delete_knowledge_node (default: false). It deletes a whole subtree and cannot be undone.
+  allowPageDelete?: boolean; // Offer hindsight_delete_page_node (default: false). It deletes a whole subtree and cannot be undone.
+  // Deprecated: the old name of allowPageDelete, still read as its fallback. Remove in 2.x.
+  allowKnowledgeDelete?: boolean;
   dynamicBankGranularity?: Array<"agent" | "provider" | "channel" | "user">; // Fields for bank ID derivation. Default: ['agent', 'channel', 'user']
   autoRetain?: boolean; // Default: true
   retainRoles?: Array<"user" | "assistant" | "system" | "tool">; // Roles to include in retained transcript. Default: ['user', 'assistant']
@@ -170,6 +178,7 @@ export interface PluginConfig {
   recallMaxTokens?: number; // Max tokens for recall response. Default: 1024
   recallTypes?: Array<"world" | "experience" | "observation">; // Memory types to recall. Default: ['observation'] — surfaces only the consolidated, deduplicated view (raw world/experience facts can drive the same answer multiple times when many memories say the same thing).
   preferObservations?: boolean; // When true, recall drops raw facts already consolidated into an observation while keeping unconsolidated ones. Pair with recallTypes including raw types to catch just-retained facts without duplicating consolidated content. Default: false.
+  recallIncludeChunks?: boolean; // When true, hindsight_recall also returns the original text (chunk) each memory was extracted from, plus its document id. Auto-recall is unaffected. Default: false
   recallMinScores?: MinScores; // Optional per-stage score floors. Missing fields impose no floor; missing/null result scores pass.
   recallRoles?: Array<"user" | "assistant" | "system" | "tool">; // Roles to include when composing contextual recall query. Default: ['user', 'assistant']
   retainEveryNTurns?: number; // Retain every Nth turn (1 = every turn, default: 1). Values > 1 enable chunked retention.

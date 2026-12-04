@@ -11,7 +11,6 @@ Stop with Ctrl+C.
 """
 
 import argparse
-import asyncio
 import atexit
 import dataclasses
 import errno
@@ -42,6 +41,7 @@ from .daemon import (
     ENV_DAEMON_CHILD,
     daemonize,
 )
+from .utils import configure_stdio
 
 # `create_app`, `MemoryEngine` and the extension machinery are NOT imported at module level, and
 # that is load-bearing rather than tidiness. uvicorn's multiprocess supervisor uses spawn, so every
@@ -95,9 +95,8 @@ def _cleanup():
     global _memory
     if _memory is not None and _memory._pg0 is not None:
         try:
-            loop = asyncio.new_event_loop()
-            loop.run_until_complete(_memory._pg0.stop())
-            loop.close()
+            # Sync on purpose: by atexit time the thread pool refuses new work (#7031).
+            _memory._pg0.stop_sync()
             print("\npg0 stopped.")
         except Exception as e:
             print(f"\nError stopping pg0: {e}")
@@ -278,6 +277,7 @@ def main():
     """Main entry point for the CLI."""
     global _memory
 
+    configure_stdio()
     load_dotenv_for_entrypoint()
 
     # Arm profiling here, after .env is loaded and before anything starts serving, so a
@@ -481,7 +481,12 @@ def main():
             database_url=config.database_url,
             llm_provider=config.llm_provider,
             llm_model=config.llm_model,
-            embeddings_provider=config.embeddings_provider,
+            embeddings_provider=(
+                f"{(config.query_embeddings or config).embeddings_provider} (queries), "
+                f"{(config.passage_embeddings or config).embeddings_provider} (passages)"
+                if config.query_embeddings or config.passage_embeddings
+                else config.embeddings_provider
+            ),
             # Recall ranks with the decision model instead when one is set up for it.
             reranker_provider=(
                 "decision model" if config.decision_model_config("recall") else config.reranker_provider

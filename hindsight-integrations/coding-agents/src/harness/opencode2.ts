@@ -13,7 +13,7 @@
  *
  * Everything behind those four seams is the harness-agnostic RuntimeCore, exactly as for v1, so
  * opencode2 gets the same surface: per-turn recall + attribution/user-feedback injection, the
- * hindsight_* knowledge tools, cold-check auto-seed and rich write-back.
+ * hindsight_* page tools, cold-check auto-seed and rich write-back.
  *
  * Two deliberate differences from the v1 adapter, both forced by the host:
  *
@@ -23,9 +23,9 @@
  *    the config file is not a sandbox either: the user's own global `permissions` are appended
  *    AFTER an agent's rules (verified against 0.0.0-beta-18743, where `explore`'s `edit: deny`
  *    ends up followed by a user's `edit: allow`). The survey reads untrusted repo files, so
- *    without a guaranteed read-only boundary it must not run under this host — opencode2 falls
- *    back to another installed agent's CLI, the same treatment kilo/cline/cursor/dcode already
- *    get (core/survey.ts). Revisit if v2 gains plugin-defined agents.
+ *    without a guaranteed read-only boundary it must not run under this host — opencode2 gets no
+ *    survey, the same as kilo/cline/cursor/dcode (core/survey.ts). Revisit if v2 gains
+ *    plugin-defined agents.
  *
  *  - NO toast. v2's plugin client can OBSERVE `tui.toast.show` events but cannot publish one, so
  *    the seed banner is logged rather than shown. `RuntimeCore.notify` is optional and fail-open.
@@ -47,9 +47,9 @@ import { resolveHostMemory } from "../core/host-client";
 import { describeError } from "../core/log";
 import { diag } from "../core/diag";
 import { RuntimeCore } from "../core/runtime";
-import type { ToolSpec } from "../core/knowledge-tools";
+import type { ToolSpec } from "../core/page-tools";
 import { readOpencode2Messages, type Oc2Message } from "../core/transcript-opencode2";
-import { readPackagedSkill } from "../core/skill-sync";
+import { readPackagedSkills } from "../core/skill-sync";
 import { resolveProjectDirectory } from "./plugin-entry";
 
 /** The v2 SDK exports its plugin surface as a namespace (`export * as Plugin`), so the interface a
@@ -73,10 +73,6 @@ const IDLE_EVENTS = new Set([
   "session.execution.failed",
   "session.execution.interrupted",
 ]);
-
-/** The companion skill's directory name everywhere else (core/skill-dirs.ts), reused as the id and
- *  name this host registers it under so the two routes name the same skill. */
-const SKILL_ID = "hindsight-coding-agent";
 
 /** Structural subset of the v2 event envelope we act on. */
 interface Oc2Event {
@@ -115,7 +111,9 @@ function toOpencode2Tool(spec: ToolSpec) {
 }
 
 /**
- * Publish the packaged companion skill into this host's skill registry.
+ * Publish the packaged companion skills into this host's skill registry, each under its directory
+ * name everywhere else (core/skill-dirs.ts SKILL_NAMES) as id and name, so both routes name the
+ * same skills.
  *
  * Every other skills-capable host gets the skill as a COPY our installer drops in its skills
  * directory (core/skill-dirs.ts). opencode2 has none to drop into: it discovers `~/.claude/skills`
@@ -131,15 +129,13 @@ function toOpencode2Tool(spec: ToolSpec) {
  * carry every field the host requires.
  */
 async function registerCompanionSkill(ctx: Opencode2Context, harness: string): Promise<void> {
-  const skill = readPackagedSkill();
-  if (!skill) return;
-  try {
-    await ctx.skill.transform((draft) =>
-      draft.add({ id: SKILL_ID, name: SKILL_ID, ...skill } as never)
-    );
-    diag(harness, "skill_registered", { id: SKILL_ID });
-  } catch (e) {
-    diag(harness, "skill_register_failed", { error: describeError(e) });
+  for (const { name, ...skill } of readPackagedSkills()) {
+    try {
+      await ctx.skill.transform((draft) => draft.add({ id: name, name, ...skill } as never));
+      diag(harness, "skill_registered", { id: name });
+    } catch (e) {
+      diag(harness, "skill_register_failed", { id: name, error: describeError(e) });
+    }
   }
 }
 
@@ -162,7 +158,7 @@ export async function wireOpencode2Runtime(
     readOpencode2Messages((await ctx.session.context({ sessionID })) as Oc2Message[])
   );
 
-  // Register the full hindsight_* knowledge + recall suite natively (no MCP server needed).
+  // Register the full hindsight_* page + recall suite natively (no MCP server needed).
   await ctx.tool.transform((draft) => {
     for (const spec of core.toolSpecs()) draft.add(toOpencode2Tool(spec));
   });
@@ -174,7 +170,7 @@ export async function wireOpencode2Runtime(
   const ownSessions = new Set<string>();
 
   // Each user turn: recall on the prompt, then add this turn's injection (recalled memories +
-  // attribution/user-feedback framing, plus the knowledge preamble on turn 1 and the roster refresh
+  // attribution/user-feedback framing, plus the pages preamble on turn 1 and the roster refresh
   // on cadence) as a synthetic message — a stored, model-facing user message the host lands just
   // before the prompt (verified against 0.0.0-beta-18743), and that `resume: false` keeps from
   // starting a run of its own. Stored, it stays in the turn it was made for and every later request
@@ -219,9 +215,14 @@ export async function wireOpencode2Runtime(
   void (async () => {
     for await (const event of ctx.event.subscribe({ signal: events.signal })) {
       const e = event as Oc2Event;
-      if (!e.type || !IDLE_EVENTS.has(e.type)) continue;
       const sessionID = e.data?.sessionID;
       if (!sessionID || !ownSessions.has(sessionID)) continue;
+      // A compaction counts as a new session start (#6527): the next prompt delivers memory again.
+      if (e.type === "session.compaction.ended") {
+        core.onCompacted(sessionID);
+        continue;
+      }
+      if (!e.type || !IDLE_EVENTS.has(e.type)) continue;
       diag(harness, "idle_signal", { signal: e.type, session: sessionID });
       // Deliberately NOT awaited: a retain must never stall delivery of the next event.
       void core.onSessionIdle(sessionID);

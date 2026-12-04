@@ -16,19 +16,18 @@ Postgres, so the caller no longer acquires a connection it would not use.
 from __future__ import annotations
 
 import json
-import logging
 import uuid
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any
 
 from ...db_utils import acquire_with_retry
-from ...document_history import note_observations_removed
 from ...search.tags import TagGroup, TagsMatch, build_tag_groups_where_clause, build_tags_where_clause
 from ...time_filter import DOCUMENT_TIME_FIELDS, build_time_clause
 from ..base import (
     AttachmentRef,
     DeletedDocument,
+    DocumentCursor,
     DocumentSourceUnits,
     DocumentTags,
     ObservationChunkIds,
@@ -36,9 +35,7 @@ from ..base import (
     StoredMemory,
 )
 from . import counts
-
-logger = logging.getLogger(__name__)
-
+from .writes import delete_stale_observations
 
 # ------------------------------------------------------------------ uploaded file
 
@@ -347,11 +344,19 @@ async def delete_document_rows(
 
 
 async def current_document_tags(
-    *, conn, fq_table: Callable[[str], str], bank_id: str, document_id: str
+    *, conn, fq_table: Callable[[str], str], bank_id: str, document_id: str, for_update: bool = False
 ) -> DocumentTags:
-    """The tags the `documents` row carries; ``found=False`` when there is no row."""
+    """The tags the `documents` row carries; ``found=False`` when there is no row.
+
+    ``for_update`` row-locks the document until the caller's transaction ends. ``FOR NO KEY
+    UPDATE``, not ``FOR UPDATE``: the id stays put, and ``FOR UPDATE`` would also block the
+    ``FOR KEY SHARE`` a foreign-key check takes on this row. An invalidate of one of the
+    document's memories holds that memory and inserts its archive row (FK to this document),
+    while the tag update holding this lock writes that memory next: a deadlock (#6670).
+    """
+    _lock = " FOR NO KEY UPDATE" if for_update else ""
     _doc_row = await conn.fetchrow(
-        f"SELECT tags FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2",
+        f"SELECT tags FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2{_lock}",
         document_id,
         bank_id,
     )
@@ -363,13 +368,18 @@ async def current_document_tags(
 async def documents_tags(
     *, conn, fq_table: Callable[[str], str], bank_id: str, document_ids: list[str]
 ) -> dict[str, list[str]]:
-    """document id -> its `documents.tags`, for the ids that have a row in this bank."""
-    rows = await conn.fetch(
-        f"SELECT id, tags FROM {fq_table('documents')} WHERE id = ANY($1) AND bank_id = $2",
-        document_ids,
-        bank_id,
-    )
-    return {row["id"]: list(row["tags"] or []) for row in rows}
+    """document id -> its `documents.tags`, for the ids that have a row in this bank.
+
+    Read in groups of 1,000: Oracle expands ``= ANY`` into an IN list, which caps at 1,000."""
+    out: dict[str, list[str]] = {}
+    for start in range(0, len(document_ids), 1000):
+        rows = await conn.fetch(
+            f"SELECT id, tags FROM {fq_table('documents')} WHERE id = ANY($1) AND bank_id = $2",
+            document_ids[start : start + 1000],
+            bank_id,
+        )
+        out.update({row["id"]: list(row["tags"] or []) for row in rows})
+    return out
 
 
 async def update_document_tags(
@@ -432,9 +442,9 @@ async def retag_document_memories(
     retagged: Callable[[list[str] | None], list[str]],
     rescoped: Callable[[Any], str | None],
 ) -> RetagResult:
-    """Retag the document's units, then delete the observations built on the units whose
-    observation scopes that moves and requeue their sources (the document's and every co-source)
-    for re-consolidation. Units whose scopes stay put keep their observations (#5593).
+    """Delete the observations built on the units whose observation scopes the retag moves,
+    requeue their sources (the document's and every co-source) for re-consolidation, then
+    retag the document's units. Units whose scopes stay put keep their observations (#5593).
 
     ``tags`` is ``None`` for a change of observation scopes alone (#5309): no unit's tags are
     written, and only the units whose scopes move are stamped as edited.
@@ -442,7 +452,6 @@ async def retag_document_memories(
     Every unit that moved is requeued, whether or not it had an observation: it was consolidated
     under scopes it no longer writes to (the same rule a re-retain follows).
     """
-    invalidated_obs = 0
     # `tags` as well as `id`: the projection each unit must keep is read
     # here, before the blanket write below overwrites it.
     unit_rows = await conn.fetch(
@@ -451,19 +460,6 @@ async def retag_document_memories(
         document_id,
         bank_id,
     )
-    _by_scopes: dict[str, list] = {}
-    for _row in unit_rows:
-        _scopes_json = rescoped(_row["observation_scopes"])
-        if _scopes_json is not None:
-            _by_scopes.setdefault(_scopes_json, []).append(_row["id"])
-    for _scopes_json, _ids in _by_scopes.items():
-        await conn.execute(
-            f"UPDATE {fq_table('memory_units')} SET observation_scopes = $1 "
-            f"WHERE bank_id = $2 AND id = ANY($3::uuid[])",
-            _scopes_json,
-            bank_id,
-            _ids,
-        )
     from ...consolidation.consolidator import write_scopes_changed
 
     # Only the units whose observation scopes actually move: under `shared` or an explicit
@@ -480,6 +476,33 @@ async def retag_document_memories(
             row["observation_scopes"] if new_scopes is None else new_scopes,
         ):
             unit_ids.append(str(row["id"]))
+
+    _by_scopes: dict[str, list] = {}
+    for _row in unit_rows:
+        _scopes_json = rescoped(_row["observation_scopes"])
+        if _scopes_json is not None:
+            _by_scopes.setdefault(_scopes_json, []).append(_row["id"])
+
+    # Sweep BEFORE any write, the way the delete path does: it locks the units this writes, the
+    # observations over the units that move and their co-sources in OTHER documents in one id
+    # order, then deletes those observations and requeues the co-sources. Writing the own units
+    # first and reaching for the shared rows after deadlocked two tag updates of documents that
+    # share an observation, or one and a document delete (#6653).
+    own_written = (
+        [row["id"] for row in unit_rows] if tags is not None else [i for ids in _by_scopes.values() for i in ids]
+    )
+    invalidated_obs = await delete_stale_observations(
+        conn=conn, ops=ops, fq_table=fq_table, bank_id=bank_id, fact_ids=unit_ids, also_lock=own_written
+    )
+
+    for _scopes_json, _ids in _by_scopes.items():
+        await conn.execute(
+            f"UPDATE {fq_table('memory_units')} SET observation_scopes = $1 "
+            f"WHERE bank_id = $2 AND id = ANY($3::uuid[])",
+            _scopes_json,
+            bank_id,
+            _ids,
+        )
 
     if tags is None:
         # A scope change alone writes no tags, so nothing above stamped the units that moved.
@@ -527,73 +550,6 @@ async def retag_document_memories(
 
     if unit_ids:
         unit_uuids = [uuid.UUID(uid) for uid in unit_ids]
-        unit_uuid_set = {str(u) for u in unit_uuids}
-        if ops.uses_observation_sources_table:
-            affected_obs = await conn.fetch(
-                f"""
-                SELECT mu.id, mu.source_memory_ids
-                FROM {fq_table("memory_units")} mu
-                WHERE mu.bank_id = $1
-                  AND mu.fact_type = 'observation'
-                  AND EXISTS (
-                      SELECT 1 FROM {fq_table("observation_sources")} os
-                      WHERE os.observation_id = mu.id
-                        AND os.source_id = ANY($2::uuid[])
-                  )
-                """,
-                bank_id,
-                unit_uuids,
-            )
-        else:
-            affected_obs = await conn.fetch(
-                f"""
-                SELECT id, source_memory_ids
-                FROM {fq_table("memory_units")}
-                WHERE bank_id = $1
-                  AND fact_type = 'observation'
-                  AND source_memory_ids && $2::uuid[]
-                """,
-                bank_id,
-                unit_uuids,
-            )
-        if affected_obs:
-            obs_ids = [obs["id"] for obs in affected_obs]
-            note_observations_removed(
-                {str(obs["id"]): [str(src) for src in obs["source_memory_ids"] or []] for obs in affected_obs}, unit_ids
-            )
-
-            seen: set[str] = set()
-            other_source_uuids: list[uuid.UUID] = []
-            for obs in affected_obs:
-                for src_id in obs["source_memory_ids"] or []:
-                    src_str = str(src_id)
-                    if src_str not in unit_uuid_set and src_str not in seen:
-                        other_source_uuids.append(src_id)
-                        seen.add(src_str)
-
-            await conn.execute(
-                f"DELETE FROM {fq_table('memory_units')} WHERE id = ANY($1::uuid[])",
-                obs_ids,
-            )
-            # Requeue the co-sources the deleted observations strand: bookkeeping only, so
-            # `updated_at` stays put (see META_UPDATED_AT).
-            if other_source_uuids:
-                await conn.execute(
-                    f"""
-                    UPDATE {fq_table("memory_units")}
-                    SET consolidated_at = NULL
-                    WHERE id = ANY($1::uuid[])
-                      AND fact_type IN ('experience', 'world')
-                    """,
-                    other_source_uuids,
-                )
-            invalidated_obs = len(obs_ids)
-            logger.info(
-                f"[OBSERVATIONS] Deleted {invalidated_obs} observations, reset "
-                f"{len(unit_ids)} document source memories and "
-                f"{len(other_source_uuids)} co-source memories for re-consolidation "
-                f"after document update on '{document_id}' in bank {bank_id}"
-            )
         # Requeue every unit that moved — bookkeeping only, so `updated_at` stays put (see
         # META_UPDATED_AT); the write above is what stamped these rows.
         await conn.execute(
@@ -627,12 +583,17 @@ async def list_documents(
     end_date: datetime | None,
     limit: int,
     offset: int,
+    cursor: DocumentCursor | None = None,
 ) -> dict[str, Any]:
     """A page of the bank's `documents` rows with their memory counts —
-    ``{items, total, limit, offset, total_is_estimate}``.
+    ``{items, total, limit, offset, total_is_estimate, next_cursor}``.
 
     A `q` search is capped at `DOCUMENT_SEARCH_CAP` matches: past it, ``total`` is the cap,
-    ``total_is_estimate`` is true, and no page reaches beyond it."""
+    ``total_is_estimate`` is true, and no page reaches beyond it.
+
+    ``cursor`` resumes a walk by seeking past the previous page's last row instead of an OFFSET,
+    and reuses the first page's count instead of counting again. Both used to run per page, so a
+    walk of N documents re-sorted and re-counted up to N rows on every page (#7184)."""
     async with acquire_with_retry(backend) as conn:
         # Build query conditions
         query_conditions = []
@@ -690,9 +651,16 @@ async def list_documents(
             # tags_clause starts with "AND", append after WHERE conditions
             where_clause = where_clause + " " + tags_clause if where_clause else "WHERE " + tags_clause[4:].lstrip()
 
+        # Rows handed out before this page: an offset, or what the cursor says it covered.
+        served = cursor.served if cursor else offset
         total_is_estimate = False
         page_limit = limit
-        if search_query:
+        if cursor:
+            total = cursor.total
+            total_is_estimate = cursor.total_is_estimate
+            if search_query:
+                page_limit = max(0, min(limit, DOCUMENT_SEARCH_CAP - served))
+        elif search_query:
             # One row past the cap is enough to know there are more; the LIMIT is what lets the
             # scan stop early instead of reading every document's text in the bank.
             count_query = f"""
@@ -712,6 +680,30 @@ async def list_documents(
             """
             total = (await conn.fetchrow(count_query, *query_params))["total"]
 
+        # The order is total (both timestamps are NOT NULL, `id` is unique per bank; a time window
+        # excludes NULLs on its axis), so the last row's key is an exact place to resume. Spelled out
+        # instead of a row comparison: the columns sort in mixed directions, and Oracle has none.
+        order_by = window.order_by or "updated_at DESC, created_at DESC, id"
+        page_where = where_clause
+        if cursor:
+            key_columns = [time_field or "updated_at"] if window.order_by else ["updated_at", "created_at"]
+            after = cursor.after or []
+            if len(after) != len(key_columns) + 1:
+                raise ValueError("Invalid cursor: it belongs to a listing with a different time_field")
+            try:
+                key = [datetime.fromisoformat(v) for v in after[:-1]]
+            except ValueError as e:
+                raise ValueError("Invalid cursor: pass back the next_cursor of the previous page") from e
+            query_params.extend([*key, after[-1]])
+            first = param_count + 1
+            param_count += len(after)
+            # (a < x) OR (a = x AND (b < y OR (b = y AND id > z))), innermost first.
+            seek = f"id > ${param_count}"
+            for i in reversed(range(len(key_columns))):
+                col, p = key_columns[i], f"${first + i}"
+                seek = f"{col} < {p} OR ({col} = {p} AND ({seek}))"
+            page_where = f"{where_clause} AND ({seek})"
+
         # Get documents with limit and offset (without original_text for performance)
         param_count += 1
         limit_param = f"${param_count}"
@@ -719,7 +711,7 @@ async def list_documents(
 
         param_count += 1
         offset_param = f"${param_count}"
-        query_params.append(offset)
+        query_params.append(0 if cursor else offset)
 
         documents = await conn.fetch(
             f"""
@@ -734,8 +726,8 @@ async def list_documents(
                 tags,
                 {match_columns}
             FROM {fq_table("documents")}
-            {where_clause}
-            ORDER BY {window.order_by or "updated_at DESC, created_at DESC, id"}
+            {page_where}
+            ORDER BY {order_by}
             LIMIT {limit_param} OFFSET {offset_param}
         """,
             *query_params,
@@ -782,12 +774,24 @@ async def list_documents(
                 }
             )
 
+        next_cursor = None
+        if limit > 0 and len(documents) == limit:
+            last = documents[-1]
+            keys = [last[time_field or "updated_at"]] if window.order_by else [last["updated_at"], last["created_at"]]
+            next_cursor = DocumentCursor(
+                served=served + len(documents),
+                total=total,
+                total_is_estimate=total_is_estimate,
+                after=[k.isoformat() for k in keys] + [last["id"]],
+            ).encode()
+
         return {
             "items": items,
             "total": total,
             "limit": limit,
             "offset": offset,
             "total_is_estimate": total_is_estimate,
+            "next_cursor": next_cursor,
         }
 
 

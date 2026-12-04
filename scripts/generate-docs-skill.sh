@@ -13,6 +13,10 @@ EXAMPLES_DIR="$ROOT_DIR/hindsight-docs/examples"
 SKILL_DIR="$ROOT_DIR/skills/hindsight-docs"
 REFS_DIR="$SKILL_DIR/references"
 
+# Resolve the real interpreter once: version-manager shims (pyenv, asdf) cost
+# a lot per launch, and this script launches python once per docs file.
+PY="$(python3 -c "import sys; print(sys.executable)")"
+
 # Colors
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -57,7 +61,7 @@ process_file() {
 # Figures (<Figure doc={x} />) become their step-by-step narration, read from the figure's JSON.
 render_figures() {
     if grep -q '<Figure ' "$2"; then
-        python3 "$ROOT_DIR/scripts/docs_skill_figures.py" "$1" "$2"
+        "$PY" "$ROOT_DIR/scripts/docs_skill_figures.py" "$1" "$2"
     fi
 }
 
@@ -70,7 +74,7 @@ convert_mdx_to_md() {
     local dest="$2"
 
     # Use Python for more robust processing
-    python3 - "$src" "$dest" "$EXAMPLES_DIR" "$ROOT_DIR/hindsight-docs/src/data/llmProviders.json" <<'PYTHON'
+    "$PY" - "$src" "$dest" "$EXAMPLES_DIR" "$ROOT_DIR/hindsight-docs/src/data/llmProviders.json" <<'PYTHON'
 import json
 import sys
 import re
@@ -185,6 +189,8 @@ content = re.sub(r'<LLMProviderCapabilities\s*/>', render_llm_capabilities_table
 
 content = re.sub(r'<PageHero\s+title="([^"]+)"\s+subtitle="([^"]+)"\s*/>', r'# \1\n\n\2', content)
 content = re.sub(r'</?div>\s*', '', content)
+# The Models page's provider search is interactive only; the tables below it carry the same list.
+content = re.sub(r'Find a provider and jump to its setup:\s*<ModelProviderSearch\s*/>\s*', '', content)
 
 # Convert <Tabs> to markdown sections
 # Replace <Tabs> ... </Tabs> with markdown headers
@@ -254,7 +260,7 @@ process_reference_tree() {
 normalize_markdown_file() {
     local file="$1"
 
-    python3 - "$file" <<'PYTHON'
+    "$PY" - "$file" <<'PYTHON'
 import re
 import sys
 from pathlib import Path
@@ -483,7 +489,7 @@ print_info "✓ SKILL.md created with search guidance"
 
 # Rewrite Docusaurus absolute paths (e.g. /developer/foo) to relative paths
 print_info "Rewriting Docusaurus absolute paths to relative paths..."
-python3 - "$REFS_DIR" <<'PYTHON'
+"$PY" - "$REFS_DIR" <<'PYTHON'
 import sys
 import re
 import os
@@ -512,6 +518,7 @@ def try_resolve(url_path, refs_dir):
             return candidate
     return None
 
+fence_pattern = re.compile(r'(^```.*?^```)', re.MULTILINE | re.DOTALL)
 image_pattern = re.compile(r'!\[[^\]]*\]\([^)]*\)')
 html_img_pattern = re.compile(r'<img\b[^>]*/?>',  re.IGNORECASE)
 
@@ -550,8 +557,12 @@ for md_file in refs_dir.rglob("*.md"):
                 return f'[{text}]({candidate}{sep}{frag})'
         return match.group(0)
 
-    new_content = link_pattern.sub(rewrite, content)
-    new_content = relative_link_pattern.sub(rewrite_relative, new_content)
+    # Fenced code blocks are sample text (e.g. a generated markdown file shown as-is): leave their
+    # links alone. The split keeps each fence at an odd index.
+    parts = fence_pattern.split(content)
+    for i in range(0, len(parts), 2):
+        parts[i] = relative_link_pattern.sub(rewrite_relative, link_pattern.sub(rewrite, parts[i]))
+    new_content = ''.join(parts)
     if new_content != original_content:
         md_file.write_text(new_content)
         changed += 1
@@ -561,7 +572,7 @@ PYTHON
 
 # Validate: no links point outside the skill directory
 print_info "Validating links in generated skill files..."
-python3 - "$SKILL_DIR" <<'PYTHON'
+"$PY" - "$SKILL_DIR" <<'PYTHON'
 import sys
 import re
 from pathlib import Path
@@ -572,8 +583,11 @@ errors = []
 # Find all markdown links: [text](url) — exclude images too
 link_pattern = re.compile(r'\[([^\]]*)\]\(([^)]+)\)')
 
+# Links inside fenced code blocks are sample text, not links the skill must resolve.
+fence_pattern = re.compile(r'^```.*?^```', re.MULTILINE | re.DOTALL)
+
 for md_file in skill_dir.rglob("*.md"):
-    content = md_file.read_text()
+    content = fence_pattern.sub('', md_file.read_text())
     for match in link_pattern.finditer(content):
         url = match.group(2).split("#")[0].strip()  # strip anchors
         if not url:

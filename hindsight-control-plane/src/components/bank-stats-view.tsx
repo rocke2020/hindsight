@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { useTranslations } from "next-intl";
 import Link from "next/link";
 import { useBank } from "@/lib/bank-context";
@@ -25,6 +25,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import {
   Dialog,
   DialogContent,
@@ -87,7 +88,7 @@ export interface BankStats {
  * It also took the two refresh timestamps back when it derived staleness itself. */
 type MentalModelSummary = Pick<
   MentalModel,
-  "is_stale" | "is_knowledge_page" | "last_refreshed_at" | "last_refresh_failed_at"
+  "is_stale" | "is_page" | "last_refreshed_at" | "last_refresh_failed_at"
 >;
 
 type Period = "1h" | "12h" | "1d" | "7d" | "30d" | "90d";
@@ -125,9 +126,20 @@ interface TimeseriesBucket {
 
 type FactKey = "world" | "experience" | "observation";
 
+/** Each memory type summed over the buckets so far, for the "Running total" view. */
+export function runningTotals<B extends Pick<TimeseriesBucket, FactKey>>(buckets: B[]): B[] {
+  const sum = { world: 0, experience: 0, observation: 0 };
+  return buckets.map((b) => {
+    sum.world += b.world || 0;
+    sum.experience += b.experience || 0;
+    sum.observation += b.observation || 0;
+    return { ...b, ...sum };
+  });
+}
+
 // Palette. Memory-type hues deliberately avoid the link-type hues (teal/blue/amber)
 // so the two distributions read as different dimensions.
-const CHART_COLORS = {
+export const CHART_COLORS = {
   primary: "var(--primary)",
   // Memory composition — modern violet / pink / indigo palette.
   // Picked to stay distinct from the link-type hues (teal/blue/amber).
@@ -162,7 +174,7 @@ const FACT_META: Record<FactKey, { label: string; color: string }> = {
   observation: { label: "Observations", color: CHART_COLORS.observation },
 };
 
-function formatCompact(n: number): string {
+export function formatCompact(n: number): string {
   if (n < 1000) return n.toString();
   if (n < 1_000_000) {
     const k = n / 1000;
@@ -191,7 +203,7 @@ type ChartTooltipProps = Partial<TooltipContentProps<number, string>> & {
   valueLabel?: string;
 };
 
-function ChartTooltip({ active, payload, label, valueLabel }: ChartTooltipProps) {
+export function ChartTooltip({ active, payload, label, valueLabel }: ChartTooltipProps) {
   if (!active || !payload || payload.length === 0) return null;
   return (
     <div className="rounded-lg border border-border/60 bg-popover/95 backdrop-blur-sm px-3 py-2 shadow-md">
@@ -255,7 +267,7 @@ function parseBucketIso(iso: string): Date {
   return new Date(/[+Z-]$/.test(iso) || /[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`);
 }
 
-function formatBucketLabel(iso: string, trunc: string): string {
+export function formatBucketLabel(iso: string, trunc: string): string {
   const d = parseBucketIso(iso);
   if (trunc === "day") {
     return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
@@ -263,7 +275,7 @@ function formatBucketLabel(iso: string, trunc: string): string {
   return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 }
 
-function formatBucketTooltip(iso: string, trunc: string): string {
+export function formatBucketTooltip(iso: string, trunc: string): string {
   const d = parseBucketIso(iso);
   if (trunc === "day") {
     return d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
@@ -313,9 +325,11 @@ interface DistributionItem {
   name: string;
   value: number;
   color: string;
+  /** Makes the legend entry a link (e.g. to the list filtered on it). */
+  href?: string;
 }
 
-function Distribution({
+export function Distribution({
   title,
   items,
   emptyLabel,
@@ -353,22 +367,40 @@ function Distribution({
               ))}
           </div>
           <div className="grid grid-cols-3 gap-3 text-sm">
-            {items.map((d) => (
-              <div key={d.name} className="space-y-0.5">
-                <div className="flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-[2px]" style={{ backgroundColor: d.color }} />
-                  <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">
-                    {d.name}
-                  </span>
+            {items.map((d) => {
+              const body = (
+                <>
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-2 h-2 rounded-[2px]" style={{ backgroundColor: d.color }} />
+                    <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">
+                      {d.name}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-1.5">
+                    <CompactNumber
+                      value={d.value}
+                      className="text-base font-semibold tabular-nums"
+                    />
+                    <span className="text-[10px] text-muted-foreground tabular-nums">
+                      {total > 0 ? `${((d.value / total) * 100).toFixed(0)}%` : "0%"}
+                    </span>
+                  </div>
+                </>
+              );
+              return d.href ? (
+                <Link
+                  key={d.name}
+                  href={d.href}
+                  className="-m-1 block space-y-0.5 rounded p-1 hover:bg-muted"
+                >
+                  {body}
+                </Link>
+              ) : (
+                <div key={d.name} className="space-y-0.5">
+                  {body}
                 </div>
-                <div className="flex items-baseline gap-1.5">
-                  <CompactNumber value={d.value} className="text-base font-semibold tabular-nums" />
-                  <span className="text-[10px] text-muted-foreground tabular-nums">
-                    {total > 0 ? `${((d.value / total) * 100).toFixed(0)}%` : "0%"}
-                  </span>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </>
       )}
@@ -376,14 +408,20 @@ function Distribution({
   );
 }
 
-function InlineStat({
+export function InlineStat({
   icon: Icon,
   label,
   value,
+  display,
+  note,
 }: {
   icon: typeof Database;
   label: string;
   value: number;
+  /** Shown instead of the compact number (e.g. a byte size). */
+  display?: string;
+  /** A small line under the value (e.g. "2 in progress"). */
+  note?: React.ReactNode;
 }) {
   return (
     <div className="flex items-center gap-3 p-4">
@@ -392,10 +430,17 @@ function InlineStat({
       </div>
       <div className="flex-1 min-w-0">
         <p className="text-xs text-muted-foreground font-medium">{label}</p>
-        <CompactNumber
-          value={value}
-          className="text-2xl font-semibold text-foreground leading-tight tabular-nums block"
-        />
+        {display != null ? (
+          <span className="text-2xl font-semibold text-foreground leading-tight tabular-nums block">
+            {display}
+          </span>
+        ) : (
+          <CompactNumber
+            value={value}
+            className="text-2xl font-semibold text-foreground leading-tight tabular-nums block"
+          />
+        )}
+        {note}
       </div>
     </div>
   );
@@ -760,7 +805,7 @@ function FailedConsolidationsDialog({
   );
 }
 
-/** Freshness of a set of mental models — used for standalone models and for knowledge pages. */
+/** Freshness of a set of mental models — used for standalone models and for pages. */
 function MentalModelsCard({
   models,
   title,
@@ -881,7 +926,7 @@ function MentalModelsCard({
   );
 }
 
-const AXIS_TICK_STYLE = {
+export const AXIS_TICK_STYLE = {
   fontSize: 11,
   fill: CHART_COLORS.mutedFg,
   fontWeight: 500,
@@ -985,8 +1030,11 @@ export function MemoriesActivityChart({
   observationsEnabled: boolean;
 }) {
   const t = useTranslations("bankStats");
+  // The "Running total" label is the LLM Requests chart's, so both switches read the same.
+  const tLlm = useTranslations("llmRequestsView");
   const timeFieldLabels = getTimeFieldLabels(t as TimeFieldTranslator);
   const [period, setPeriod] = useState<Period>("7d");
+  const [cumulative, setCumulative] = useState(false);
   const [timeField, setTimeField] = useState<TimeField>("created_at");
   const [timeseries, setTimeseries] = useState<{ trunc: string; buckets: TimeseriesBucket[] }>({
     trunc: "day",
@@ -1003,7 +1051,10 @@ export function MemoriesActivityChart({
     const load = async () => {
       try {
         const data = await client.getMemoriesTimeseries(bankId, period, timeField);
-        setTimeseries({ trunc: data.trunc, buckets: data.buckets || [] });
+        const next = { trunc: data.trunc, buckets: data.buckets || [] };
+        // A poll that brings nothing new keeps the same object, so the chart
+        // only animates on a real change.
+        setTimeseries((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
       } catch (error) {
         console.error("Error loading memories timeseries:", error);
       }
@@ -1016,12 +1067,16 @@ export function MemoriesActivityChart({
   const factSeries: FactKey[] = observationsEnabled
     ? ["world", "experience", "observation"]
     : ["world", "experience"];
-  const chartData = timeseries.buckets.map((b) => ({
-    ...b,
-    label: formatBucketLabel(b.time, timeseries.trunc),
-    tooltipLabel: formatBucketTooltip(b.time, timeseries.trunc),
-  }));
-  const ingestedTotal = chartData.reduce(
+  const chartData = useMemo(() => {
+    const rows = timeseries.buckets.map((b) => ({
+      ...b,
+      label: formatBucketLabel(b.time, timeseries.trunc),
+      tooltipLabel: formatBucketTooltip(b.time, timeseries.trunc),
+    }));
+    return cumulative ? runningTotals(rows) : rows;
+  }, [timeseries, cumulative]);
+  // The period's total, whichever view is on.
+  const ingestedTotal = timeseries.buckets.reduce(
     (sum, b) => sum + factSeries.reduce((s, k) => s + (enabledSeries[k] ? b[k] || 0 : 0), 0),
     0
   );
@@ -1073,8 +1128,8 @@ export function MemoriesActivityChart({
             </button>
           ))}
         </div>
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             {factSeries.map((k) => {
               const meta = FACT_META[k];
               const on = enabledSeries[k];
@@ -1097,9 +1152,15 @@ export function MemoriesActivityChart({
               );
             })}
           </div>
-          <span className="text-xs text-muted-foreground tabular-nums">
-            <CompactNumber value={ingestedTotal} /> {t("totalSuffix")}
-          </span>
+          <div className="flex items-center gap-3">
+            <label className="flex items-center gap-2 cursor-pointer text-[11px]">
+              <Switch checked={cumulative} onCheckedChange={setCumulative} />
+              <span className="text-muted-foreground">{tLlm("runningTotal")}</span>
+            </label>
+            <span className="text-xs text-muted-foreground tabular-nums">
+              <CompactNumber value={ingestedTotal} /> {t("totalSuffix")}
+            </span>
+          </div>
         </div>
       </CardHeader>
       <CardContent>
@@ -1157,7 +1218,6 @@ export function MemoriesActivityChart({
                       stroke={FACT_META[k].color}
                       strokeWidth={2}
                       fill={`url(#grad-${k})`}
-                      isAnimationActive={false}
                     />
                   ) : null
                 )}
@@ -1234,9 +1294,9 @@ export function BankStatsView() {
         <MemoryStoreCard stats={stats} observationsEnabled={observationsEnabled} />
       </section>
 
-      {/* KNOWLEDGE — consolidation, mental models, knowledge pages */}
+      {/* SYNTHESIS — consolidation, mental models, pages */}
       <section>
-        <SectionHeading>{t("knowledgeSection")}</SectionHeading>
+        <SectionHeading>{t("synthesisSection")}</SectionHeading>
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           <ConsolidationCard
             done={consolidatedDone}
@@ -1247,11 +1307,11 @@ export function BankStatsView() {
             href={bankRoute(currentBank, "?view=data&subTab=observations")}
           />
           <MentalModelsCard
-            models={mentalModels.filter((m) => !m.is_knowledge_page)}
+            models={mentalModels.filter((m) => !m.is_page)}
             title={t("mentalModels")}
             emptyLabel={t("noMentalModels")}
             Icon={Brain}
-            href={bankRoute(currentBank, "?view=knowledge&knowledgeTab=models")}
+            href={bankRoute(currentBank, "?view=pages&pagesTab=models")}
             hints={{
               inSync: t("hintModelsInSync"),
               stale: t("hintModelsStale"),
@@ -1260,11 +1320,11 @@ export function BankStatsView() {
             }}
           />
           <MentalModelsCard
-            models={mentalModels.filter((m) => m.is_knowledge_page)}
-            title={t("knowledgePages")}
-            emptyLabel={t("noKnowledgePages")}
+            models={mentalModels.filter((m) => m.is_page)}
+            title={t("pages")}
+            emptyLabel={t("noPages")}
             Icon={BookOpen}
-            href={bankRoute(currentBank, "?view=knowledge&knowledgeTab=pages")}
+            href={bankRoute(currentBank, "?view=pages&pagesTab=pages")}
             hints={{
               inSync: t("hintPagesInSync"),
               stale: t("hintPagesStale"),

@@ -2,9 +2,11 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslations } from "next-intl";
+import { useSearchParams } from "next/navigation";
+import { TraceRuns } from "./llm-requests-view";
 import { toast } from "sonner";
 import { useBank } from "@/lib/bank-context";
-import { client, type OperationProgress } from "@/lib/api";
+import { client, type ControlPlaneClient, type OperationProgress } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import {
   Table,
@@ -44,6 +46,7 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { DocumentChunkModal } from "./document-chunk-modal";
 import { withBasePath } from "@/lib/base-path";
+import { formatDurationMs, operationDurationMs } from "@/lib/relative-time";
 
 interface Operation {
   id: string;
@@ -52,6 +55,8 @@ interface Operation {
   document_id: string | null;
   created_at: string;
   updated_at?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
   status: string;
   error_message: string | null;
   next_retry_at?: string | null;
@@ -81,6 +86,7 @@ type OperationDetails =
       operation_type: string | null;
       created_at: string | null;
       updated_at: string | null;
+      started_at?: string | null;
       completed_at: string | null;
       error_message: string | null;
       next_retry_at?: string | null;
@@ -104,6 +110,7 @@ type OperationDetails =
       operation_type?: never;
       created_at?: never;
       updated_at?: never;
+      started_at?: never;
       completed_at?: never;
       error_message?: never;
       next_retry_at?: never;
@@ -128,6 +135,7 @@ const OPERATION_TYPE_VALUES = [
   "export_bank",
   "import_bank",
   "clone_bank",
+  "knowledge_ingest",
 ] as const;
 
 const STATUS_FILTER_VALUES = [
@@ -139,9 +147,47 @@ const STATUS_FILTER_VALUES = [
   "cancelled",
 ] as const;
 
-export function BankOperationsView() {
+// The five job calls, from the memory-bank API or the knowledge-bank one: the same job table and
+// shapes, but a knowledge bank's jobs are only served under /knowledge-banks.
+// Looked up on each call, not bound at load: tests swap `client` for a partial fake.
+type Ops = {
+  list: ControlPlaneClient["listOperations"];
+  get: ControlPlaneClient["getOperationStatus"];
+  cancel: ControlPlaneClient["cancelOperation"];
+  retry: ControlPlaneClient["retryOperation"];
+  remove: ControlPlaneClient["deleteOperation"];
+};
+const MEMORY_BANK_OPS: Ops = {
+  list: (...a) => client.listOperations(...a),
+  get: (...a) => client.getOperationStatus(...a),
+  cancel: (...a) => client.cancelOperation(...a),
+  retry: (...a) => client.retryOperation(...a),
+  remove: (...a) => client.deleteOperation(...a),
+};
+const KNOWLEDGE_BANK_OPS: Ops = {
+  list: (...a) => client.listKnowledgeBankOperations(...a),
+  get: (...a) => client.getKnowledgeBankOperation(...a),
+  cancel: (...a) => client.cancelKnowledgeBankOperation(...a),
+  retry: (...a) => client.retryKnowledgeBankOperation(...a),
+  remove: (...a) => client.deleteKnowledgeBankOperation(...a),
+};
+
+export function BankOperationsView({
+  bankId,
+  knowledgeBank = false,
+  hideTypeFilter = false,
+}: {
+  /** A bank outside the bank context: a knowledge bank, whose page keeps the context empty. */
+  bankId?: string;
+  /** `bankId` is a knowledge bank: its jobs come from the knowledge-bank API. */
+  knowledgeBank?: boolean;
+  /** For a bank with one kind of operation (a knowledge bank only ingests), where the filter has nothing to pick. */
+  hideTypeFilter?: boolean;
+} = {}) {
   const t = useTranslations("bankOperations");
-  const { currentBank } = useBank();
+  const { currentBank: contextBank } = useBank();
+  const currentBank = bankId ?? contextBank;
+  const ops = knowledgeBank ? KNOWLEDGE_BANK_OPS : MEMORY_BANK_OPS;
   const [operations, setOperations] = useState<Operation[]>([]);
   const [totalOperations, setTotalOperations] = useState(0);
   const [statusFilter, setStatusFilter] = useState<string | null>(null);
@@ -187,6 +233,7 @@ export function BankOperationsView() {
     export_bank: t("operationType.exportBank"),
     import_bank: t("operationType.importBank"),
     clone_bank: t("operationType.cloneBank"),
+    knowledge_ingest: t("operationType.knowledgeIngest"),
   };
 
   const formatStatus = (status: string | null | undefined) =>
@@ -289,6 +336,13 @@ export function BankOperationsView() {
     return t("heartbeat.hoursAgo", { hours: Math.floor(secs / 3600) });
   };
 
+  // Start to end, or start to now while it runs: `nowMs` ticks every second while anything
+  // is processing, so a running operation's duration counts up and a stuck one stands out.
+  const formatRunTime = (startedAt?: string | null, endedAt?: string | null): string => {
+    const ms = operationDurationMs(startedAt, endedAt, nowMs);
+    return ms === null ? "—" : formatDurationMs(ms);
+  };
+
   // Render the last-known progress snapshot for a running operation. The worker writes
   // it per LLM batch / sub-batch; a snapshot that keeps advancing (and a heartbeat that
   // stays fresh) means a healthy long-running job, a frozen one means it may be stuck.
@@ -375,7 +429,7 @@ export function BankOperationsView() {
 
       setLoading(true);
       try {
-        const opsData = await client.listOperations(currentBank, {
+        const opsData = await ops.list(currentBank, {
           status: newStatusFilter || undefined,
           type: newTaskTypeFilter || undefined,
           limit,
@@ -393,7 +447,7 @@ export function BankOperationsView() {
         setLoading(false);
       }
     },
-    [currentBank, statusFilter, offset, taskTypeFilter, limit]
+    [ops, currentBank, statusFilter, offset, taskTypeFilter, limit]
   );
 
   const handleFilterChange = (newFilter: string | null) => {
@@ -418,7 +472,7 @@ export function BankOperationsView() {
 
     setCancellingOpId(operationId);
     try {
-      await client.cancelOperation(currentBank, operationId);
+      await ops.cancel(currentBank, operationId);
       await loadOperations();
     } catch (error) {
       // Error toast is shown automatically by the API client interceptor
@@ -432,7 +486,7 @@ export function BankOperationsView() {
 
     setRetryingOpId(operationId);
     try {
-      await client.retryOperation(currentBank, operationId);
+      await ops.retry(currentBank, operationId);
       await loadOperations();
     } catch (error) {
       // Error toast is shown automatically by the API client interceptor
@@ -460,7 +514,7 @@ export function BankOperationsView() {
     let done = 0;
     for (const op of failed) {
       try {
-        await client.retryOperation(currentBank, op.id);
+        await ops.retry(currentBank, op.id);
         done++;
       } catch {
         // Error toast is shown automatically by the API client interceptor
@@ -473,12 +527,18 @@ export function BankOperationsView() {
   };
   const failedOnPage = operations.filter((op) => op.status === "failed" || isDeferred(op)).length;
 
+  // The dialog holds the snapshot it opened with; the polled list row is fresher, so an operation
+  // that ends while the dialog is open shows its end and stops counting instead of running on.
+  const selectedRow = operations.find((op) => op.id === selectedOperation?.operation_id);
+  const selectedStartedAt = selectedRow?.started_at ?? selectedOperation?.started_at;
+  const selectedEndedAt = selectedRow?.completed_at ?? selectedOperation?.completed_at;
+
   const handleDeleteOperation = async (operationId: string) => {
     if (!currentBank) return;
 
     setDeletingOpId(operationId);
     try {
-      await client.deleteOperation(currentBank, operationId);
+      await ops.remove(currentBank, operationId);
       if (selectedOperation?.operation_id === operationId) {
         setDialogOpen(false);
         setSelectedOperation(null);
@@ -498,7 +558,7 @@ export function BankOperationsView() {
     setDialogOpen(true);
     setPayloadLoadedFor(null);
     try {
-      const details = await client.getOperationStatus(currentBank, operationId);
+      const details = await ops.get(currentBank, operationId);
       setSelectedOperation(details);
     } catch (error) {
       console.error("Error loading operation details:", error);
@@ -508,13 +568,21 @@ export function BankOperationsView() {
     }
   };
 
+  // `?operation=<id>` opens that operation's details, so a model call's trace can link here.
+  const linkedOperationId = useSearchParams()?.get("operation") ?? null;
+  useEffect(() => {
+    if (linkedOperationId && currentBank && !knowledgeBank) handleOperationClick(linkedOperationId);
+    // Open once per linked id; handleOperationClick is recreated every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [linkedOperationId, currentBank, knowledgeBank]);
+
   const handleLoadRaw = async () => {
     if (!currentBank || !selectedOperation?.operation_id) return;
 
     setLoadingPayload(true);
     try {
       const opId = selectedOperation.operation_id;
-      const details = await client.getOperationStatus(currentBank, opId, {
+      const details = await ops.get(currentBank, opId, {
         includePayload: true,
       });
       setSelectedOperation(details);
@@ -609,26 +677,28 @@ export function BankOperationsView() {
               {t("action.retryAll", { count: failedOnPage })}
             </Button>
           )}
-          <Select
-            value={taskTypeFilter ?? "all"}
-            onValueChange={(val) => handleTaskTypeFilterChange(val === "all" ? null : val)}
-          >
-            <SelectTrigger className="h-9 w-[180px] text-sm">
-              <SelectValue placeholder={t("allTypes")} />
-            </SelectTrigger>
-            <SelectContent>
-              {OPERATION_TYPE_VALUES.map((value) => (
-                <SelectItem key={value} value={value}>
-                  <div>
-                    <div>{operationTypeLabels[value]}</div>
-                    {value !== "all" && (
-                      <div className="text-xs text-muted-foreground font-mono">{value}</div>
-                    )}
-                  </div>
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          {!hideTypeFilter && (
+            <Select
+              value={taskTypeFilter ?? "all"}
+              onValueChange={(val) => handleTaskTypeFilterChange(val === "all" ? null : val)}
+            >
+              <SelectTrigger className="h-9 w-[180px] text-sm">
+                <SelectValue placeholder={t("allTypes")} />
+              </SelectTrigger>
+              <SelectContent>
+                {OPERATION_TYPE_VALUES.map((value) => (
+                  <SelectItem key={value} value={value}>
+                    <div>
+                      <div>{operationTypeLabels[value]}</div>
+                      {value !== "all" && (
+                        <div className="text-xs text-muted-foreground font-mono">{value}</div>
+                      )}
+                    </div>
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
           <div className="flex max-w-full gap-1 overflow-x-auto bg-muted p-1 rounded-lg">
             {STATUS_FILTER_VALUES.map((filter) => (
               <button
@@ -656,6 +726,7 @@ export function BankOperationsView() {
                     <TableHead className="w-[100px]">{t("table.id")}</TableHead>
                     <TableHead>{t("table.type")}</TableHead>
                     <TableHead>{t("table.created")}</TableHead>
+                    <TableHead>{t("field.duration")}</TableHead>
                     <TableHead>{t("field.updated")}</TableHead>
                     {/* Fixed width so the row doesn't reflow when the inline progress
                         appears/disappears as an operation starts or finishes. */}
@@ -688,6 +759,9 @@ export function BankOperationsView() {
                       </TableCell>
                       <TableCell className="text-sm text-muted-foreground">
                         {new Date(op.created_at).toLocaleString()}
+                      </TableCell>
+                      <TableCell className="text-sm text-muted-foreground whitespace-nowrap tabular-nums">
+                        {formatRunTime(op.started_at, op.completed_at)}
                       </TableCell>
                       <TableCell
                         className="text-sm text-muted-foreground"
@@ -876,16 +950,32 @@ export function BankOperationsView() {
                           : t("notAvailable")}
                       </div>
                     </div>
-                    {selectedOperation.completed_at && (
-                      <div>
-                        <div className="text-sm font-medium text-muted-foreground">
-                          {t("field.completed")}
-                        </div>
-                        <div className="mt-1 text-sm">
-                          {new Date(selectedOperation.completed_at).toLocaleString()}
-                        </div>
+                    <div>
+                      <div className="text-sm font-medium text-muted-foreground">
+                        {t("field.started")}
                       </div>
-                    )}
+                      <div className="mt-1 text-sm">
+                        {selectedStartedAt ? new Date(selectedStartedAt).toLocaleString() : "—"}
+                      </div>
+                    </div>
+                    {/* "Ended", not "Completed": the time is also set when an operation
+                        fails or is cancelled. */}
+                    <div>
+                      <div className="text-sm font-medium text-muted-foreground">
+                        {t("field.ended")}
+                      </div>
+                      <div className="mt-1 text-sm">
+                        {selectedEndedAt ? new Date(selectedEndedAt).toLocaleString() : "—"}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-sm font-medium text-muted-foreground">
+                        {t("field.duration")}
+                      </div>
+                      <div className="mt-1 text-sm tabular-nums">
+                        {formatRunTime(selectedStartedAt, selectedEndedAt)}
+                      </div>
+                    </div>
                     {selectedOperation.result_metadata?.items_count !== undefined && (
                       <div>
                         <div className="text-sm font-medium text-muted-foreground">
@@ -1057,6 +1147,31 @@ export function BankOperationsView() {
                         {selectedOperation.error_message}
                       </div>
                     </div>
+                  )}
+
+                  {/* Model calls the operation's task made (a batch: its sub-batches'). */}
+                  {currentBank && !knowledgeBank && selectedOperation.operation_id && (
+                    <TraceRuns
+                      key={selectedOperation.operation_id}
+                      bankId={currentBank}
+                      filter={{ operation_id: selectedOperation.operation_id }}
+                      keep={(entry) => {
+                        // An older server ignores the filter and returns every request.
+                        const ids = new Set([
+                          selectedOperation.operation_id,
+                          ...(selectedOperation.child_operations ?? []).map((c) => c.operation_id),
+                        ]);
+                        return ids.has(String(entry.metadata?.operation_id ?? ""));
+                      }}
+                      wrap={(list) => (
+                        <div>
+                          <div className="text-sm font-medium text-muted-foreground mb-2">
+                            {t("modelCalls")}
+                          </div>
+                          {list}
+                        </div>
+                      )}
+                    />
                   )}
 
                   {/* Child Operations (for parent operations) */}

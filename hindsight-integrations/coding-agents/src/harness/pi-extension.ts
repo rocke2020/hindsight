@@ -1,14 +1,13 @@
 /**
- * Shared entrypoint factory for the pi-family EXTENSION hosts (pi and its fork Prime Agent).
+ * Shared entrypoint factory for the pi EXTENSION host. Its fork Prime Agent loaded the same shape
+ * up to 0.9; 0.10 dropped extensions, and its runtime now lives in src/prime-agent.ts.
  *
- * pi (`@earendil-works/pi-coding-agent`) loads extensions listed in `~/.pi/agent/settings.json`;
- * Prime Agent (PrimeIntellect) is a fork of pi and loads the same shape from
- * `~/.prime/agent/settings.json`. Both call an extension's default export with their `pi` API, and
- * both expose the identical surface this adapter needs: `before_agent_start` (recall +
- * user-turn injection), `agent_end` (transcript write-back), and `registerTool` for the native
- * `hindsight_*` knowledge tools. So neither host needs an adapter of its own — they differ only in
- * which harness name they report, which selects the `harnesses.<name>` config section, feeds
- * `{harness}` bank templating, and keeps their sessions attributable in diagnostics separately.
+ * pi (`@earendil-works/pi-coding-agent`) loads extensions listed in `~/.pi/agent/settings.json`
+ * and calls an extension's default export with its `pi` API, which exposes the surface this
+ * adapter needs: `before_agent_start` (recall + user-turn injection), `agent_end` (transcript
+ * write-back), and `registerTool` for the native `hindsight_*` page tools. The harness name the
+ * entry reports selects the `harnesses.<name>` config section and feeds `{harness}` bank
+ * templating.
  *
  * The memory behaviour itself stays in RuntimeCore — the same reflect-and-inject core every
  * Hindsight harness uses; this file only adapts the pi extension API at its boundary.
@@ -16,7 +15,7 @@
 import { z } from "zod";
 import { resolveHostMemory } from "../core/host-client";
 import { diag } from "../core/diag";
-import type { ToolSpec } from "../core/knowledge-tools";
+import type { ToolSpec } from "../core/page-tools";
 import { RuntimeCore } from "../core/runtime";
 import { type PiEntry, type PiMessage, readPiEntries, readPiMessages } from "../core/transcript-pi";
 
@@ -24,11 +23,13 @@ import { type PiEntry, type PiMessage, readPiEntries, readPiMessages } from "../
 // Declared locally so this package takes no dependency on the fast-moving pi / Prime Agent SDKs;
 // the real runtime passes a compatible object at load time.
 
-interface BeforeAgentStartEvent {
-  type: "before_agent_start";
-  /** The raw user prompt text. */
-  prompt: string;
-}
+/** pi 1.3+ sends a union: a user run carries `prompt`, a custom-message run (`pi.sendMessage(…,
+ *  { triggerTurn: true })`, pi's own goal resume) carries `message` and no prompt. Older pi-family
+ *  hosts send `prompt` without `messageType`. */
+type PiRunTrigger =
+  | { messageType?: "user"; prompt: string }
+  | { messageType: "custom"; prompt?: undefined; message: unknown };
+type BeforeAgentStartEvent = { type: "before_agent_start" } & PiRunTrigger;
 
 interface AgentEndEvent {
   type: "agent_end";
@@ -49,14 +50,20 @@ interface SessionManagerLike {
   getBranch?(): readonly PiEntry[];
 }
 
-/** Only what this adapter reads. Both hosts also expose a UI notifier, but the seed banner it would
- *  carry is raised inside seedIfCold, which runs when a workspace is first resolved (at extension
- *  load for the launch directory) rather than inside a handler holding a `ctx` to notify through —
- *  so it is logged rather than toasted here, and the field is not declared. */
+/** pi's notice line: one message shown to the user, outside the conversation. */
+interface PiNoticeLine {
+  notify(message: string, type?: "info" | "warning" | "error"): void;
+}
+
+/** Only what this adapter reads. */
 interface ExtensionContext {
   /** The session's working directory. Optional so a host without it falls back to the process cwd. */
   cwd?: string;
   sessionManager: SessionManagerLike;
+  /** False in print and json modes, where there is no one to show a notice to. */
+  hasUI?: boolean;
+  /** The host's notice line. Optional: an older pi-family host may not pass one. */
+  ui?: Partial<PiNoticeLine>;
 }
 
 /** A JSON-Schema-shaped parameters object. The host forwards it to the model provider verbatim. */
@@ -90,6 +97,7 @@ interface ExtensionAPI {
     handler: (event: AgentEndEvent, ctx: ExtensionContext) => Promise<void> | void
   ): void;
   on(event: "session_shutdown", handler: () => Promise<void> | void): void;
+  on(event: "session_compact", handler: (event: unknown, ctx: ExtensionContext) => void): void;
   registerTool(definition: ToolDefinition): void;
 }
 
@@ -136,14 +144,14 @@ export function toPiTool(
  * calls Hindsight directly.
  */
 export function createPiHooks(
-  core: Pick<RuntimeCore, "onPrompt" | "getInjection" | "onTranscript" | "flush">,
+  core: Pick<RuntimeCore, "onPrompt" | "getInjection" | "onTranscript" | "flush" | "onCompacted">,
   harness: string,
   sessionStart?: Promise<void>
 ) {
   let sessionStartAwaited = false;
   return {
     async beforeAgentStart(
-      event: Omit<BeforeAgentStartEvent, "type">,
+      event: PiRunTrigger,
       sessionId: string
     ): Promise<BeforeAgentStartResult | undefined> {
       if (!sessionStartAwaited) {
@@ -154,7 +162,8 @@ export function createPiHooks(
         await sessionStart;
       }
       // Called on an empty prompt too, so the core drops the previous turn's block (see onPrompt).
-      await core.onPrompt(sessionId, event.prompt.trim());
+      // A custom-message run has no prompt, and its message is not the user's words (#5592).
+      await core.onPrompt(sessionId, typeof event.prompt === "string" ? event.prompt.trim() : "");
       const injection = core.getInjection(sessionId);
       if (!injection) {
         diag(harness, "inject_empty", { session: sessionId });
@@ -179,6 +188,8 @@ export function createPiHooks(
     },
     /** The host is exiting: the last agent_end's write-back is still in flight (#5081). */
     sessionShutdown: () => core.flush(),
+    /** A compaction counts as a new session start (#6527): the next run delivers memory again. */
+    sessionCompact: (sessionId: string) => core.onCompacted(sessionId),
   };
 }
 
@@ -191,11 +202,55 @@ function createRuntime(harness: string, repoPath: string): RuntimeCore | undefin
 interface PiWorkspace {
   hooks: ReturnType<typeof createPiHooks>;
   tools: ToolSpec[];
+  notices: ReturnType<typeof piNotices>;
+}
+
+/** Notices raised before the first event, held for it. Bounded: a host that never sends one must not
+ *  grow this forever. */
+const MAX_HELD_NOTICES = 8;
+
+/**
+ * Shows a workspace's notices — the session-start status and the per-turn "recalled past decisions"
+ * preview — on pi's notice line (#5557). They are raised by RuntimeCore, which holds no `ctx`, so
+ * they go to the UI of the latest event for this workspace. The launch directory's seed status can
+ * be raised at extension load, before any event exists, so notices are held until the first one.
+ * A host without a UI (print or json mode) gets none. Every call is fail-open: a notice never breaks
+ * a turn.
+ */
+function piNotices() {
+  let ui: PiNoticeLine | undefined;
+  let attached = false;
+  const held: string[] = [];
+  const show = (text: string) => {
+    try {
+      ui?.notify(text, "info");
+    } catch {
+      /* a broken notice line must not break the turn that raised the notice */
+    }
+  };
+  return {
+    notify(title: string, message: string): void {
+      const text = `${title}: ${message}`;
+      if (ui) show(text);
+      else if (!attached && held.length < MAX_HELD_NOTICES) held.push(text);
+    },
+    /** Called with every event's ctx, so notices follow the session that last spoke. */
+    attach(ctx: ExtensionContext | undefined): void {
+      if (!ctx) return;
+      attached = true;
+      ui =
+        ctx.hasUI !== false && typeof ctx.ui?.notify === "function"
+          ? (ctx.ui as PiNoticeLine)
+          : undefined;
+      const pending = held.splice(0);
+      for (const text of pending) show(text);
+    },
+  };
 }
 
 /**
  * Build the default export for a pi-family extension host. `harness` is the name the host is known
- * by ("pi", "prime-agent"), used for config lookup, bank derivation and diagnostics scoping — it is
+ * by ("pi"), used for config lookup, bank derivation and diagnostics scoping — it is
  * NOT config-chosen; the entrypoint the host loaded determines it.
  *
  * Config and bank are resolved per SESSION, from `ctx.cwd`, and cached per directory. They used to
@@ -221,11 +276,20 @@ export function createPiExtension(
       const cached = workspaces.get(dir);
       if (cached !== undefined) return cached ?? undefined;
       const core = makeRuntime(harness, dir);
-      // Fire-and-forget cold seed (bank check + background git seed); the workspace's first
-      // before_agent_start awaits it via createPiHooks.
-      const ws = core
-        ? { hooks: createPiHooks(core, harness, core.seedIfCold(dir)), tools: core.toolSpecs() }
-        : null;
+      let ws: PiWorkspace | null = null;
+      if (core) {
+        // Wired before the seed, which is what raises the first notice.
+        const notices = piNotices();
+        core.setNotifier(notices.notify);
+        // Fire-and-forget cold seed (bank check + background git seed); the workspace's first
+        // before_agent_start awaits it via createPiHooks.
+        const sessionStart = core.seedIfCold(dir);
+        ws = {
+          hooks: createPiHooks(core, harness, sessionStart),
+          tools: core.toolSpecs(),
+          notices,
+        };
+      }
       workspaces.set(dir, ws);
       return ws ?? undefined;
     };
@@ -233,6 +297,7 @@ export function createPiExtension(
     let toolsRegistered = false;
     const at = (ctx: ExtensionContext | undefined): PiWorkspace | undefined => {
       const ws = workspaceFor(dirOf(ctx));
+      ws?.notices.attach(ctx);
       if (ws && !toolsRegistered) {
         toolsRegistered = true;
         for (const spec of ws.tools)
@@ -256,6 +321,9 @@ export function createPiExtension(
         ctx.sessionManager.getSessionId(),
         ctx.sessionManager.getBranch?.()
       )
+    );
+    pi.on("session_compact", (_event, ctx) =>
+      at(ctx)?.hooks.sessionCompact(ctx.sessionManager.getSessionId())
     );
     // Every workspace this process served may still have a write-back in flight.
     pi.on("session_shutdown", async () => {

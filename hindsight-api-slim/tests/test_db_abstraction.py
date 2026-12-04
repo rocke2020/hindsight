@@ -5,6 +5,7 @@ without requiring a live database connection.
 """
 
 import asyncio
+import re
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
@@ -225,6 +226,8 @@ class TestPostgreSQLDialect:
         assert "to_tsquery" in arm
         assert "'bm25' AS source" in arm
         assert "LIMIT $3" in arm
+        # Ties at the LIMIT cut break on id, so repeated recalls keep the same rows (#6056)
+        assert "ORDER BY ts_rank_cd(search_vector, to_tsquery('english', $4)) DESC, id LIMIT $3" in arm
         # Default language is english when bm25_language is not specified
         assert "to_tsquery('english', $4)" in arm
 
@@ -271,7 +274,8 @@ class TestPostgreSQLDialect:
             text_search_extension="vchord",
         )
         assert (
-            "-(search_vector <&> to_bm25query('idx_memory_units_text_search', tokenize($4, 'llmlingua2'))) > 0" in arm
+            "-(search_vector <&> (SELECT to_bm25query('idx_memory_units_text_search', tokenize($4, 'llmlingua2')))) > 0"
+            in arm
         )
 
     def test_build_bm25_arm_vchord_honors_custom_min_score(self, d):
@@ -568,7 +572,7 @@ class TestOracleQueryRewriter:
         assert ":2" in query2
 
     def test_left_becomes_dbms_lob_substr(self):
-        # LEFT() does not exist in Oracle (ORA-00904); knowledge-page snippets use it.
+        # LEFT() does not exist in Oracle (ORA-00904); the rewrite keeps PG-style SQL portable.
         from hindsight_api.engine.db.oracle import _rewrite_pg_to_oracle
 
         query, _, _ = _rewrite_pg_to_oracle("SELECT LEFT(mm.content, 280) AS snippet FROM t LEFT JOIN u ON 1=1")
@@ -613,6 +617,15 @@ class TestOracleQueryRewriter:
         assert "::uuid" not in query
         assert "::varchar[]" not in query
 
+    def test_array_contained_by(self):
+        # #6585: the exact tag match emits `tags <@ $N`, which Oracle cannot parse (ORA-00936).
+        from hindsight_api.engine.db.oracle import _rewrite_pg_to_oracle
+
+        query, _, _ = _rewrite_pg_to_oracle("WHERE bank_id = $1 AND (tags @> $2 AND tags <@ $2)")
+        assert "<@" not in query
+        assert "NOT EXISTS (SELECT 1 FROM JSON_TABLE(tags," in query
+        assert "JSON_TABLE(:2," in query
+
     def test_jsonb_merge_returns_clob(self):
         # Without RETURNING CLOB, JSON_MERGEPATCH returns VARCHAR2(4000) with
         # NULL ON ERROR, so large merged documents silently become NULL.
@@ -640,7 +653,7 @@ class TestOracleQueryRewriter:
         query, _, returning_cols = _rewrite_pg_to_oracle(
             "UPDATE async_operations SET result_metadata = result_metadata || $1::jsonb WHERE operation_id = $2 RETURNING status"
         )
-        assert returning_cols == ["status"]
+        assert returning_cols == ("status",)
         assert query.rstrip().endswith("RETURNING status INTO :ret_0")
 
     def test_set_local_is_a_noop(self):
@@ -733,7 +746,7 @@ class TestOracleQueryRewriter:
         assert "::uuid" not in query
         assert "::jsonb" not in query
         assert not ignore_dup
-        assert returning_cols == ["id"]
+        assert returning_cols == ("id",)
         assert "RETURNING id INTO :ret_0" in query
 
     def test_no_rewrite_needed(self):
@@ -1568,3 +1581,68 @@ class TestOracleSessionAndClobBinding:
         assert params["4"].lob_type == oracledb.DB_TYPE_CLOB and params["4"].data == text
         assert params["1"] == "doc-id" and params["3"] == bytes(16)  # a UUID stays RAW(16)
         assert params["5"] == "x" * 5000  # 4 000-32 767 bytes stay a string with a CLOB input size
+
+
+class TestStatsSummaryOracleSql:
+    """The stats summary's SQL, as the Oracle rewriter turns it out.
+
+    The Oracle CI job only runs on a label, so this is what catches the two shapes the
+    rewriter cannot translate: an aliased ``mu.tags`` under a tag scope (it emits
+    ``mu.EXISTS (...)``) and ``date_trunc`` over a ``COALESCE`` (the summary's hours are
+    the event-time timeseries).
+    """
+
+    def test_every_statement_comes_out_valid_with_a_tag_scope(self):
+        from datetime import timezone
+
+        from hindsight_api.engine.db.oracle import _rewrite_pg_to_oracle
+        from hindsight_api.engine.memories.pg import counts
+        from hindsight_api.engine.search.tags import TagGroupLeaf
+
+        statements: list[str] = []
+
+        class RecordingConn:
+            async def fetch(self, query: str, *args: object, timeout: float | None = None) -> list:
+                statements.append(_rewrite_pg_to_oracle(query).query)
+                return []
+
+            async def fetchrow(self, query: str, *args: object, timeout: float | None = None) -> None:
+                statements.append(_rewrite_pg_to_oracle(query).query)
+
+            async def fetchval(self, query: str, *args: object, timeout: float | None = None) -> int:
+                statements.append(_rewrite_pg_to_oracle(query).query)
+                return 0
+
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        scope = [TagGroupLeaf(tags=["user:dan"], match="any_strict")]
+
+        async def summarise() -> None:
+            await counts.memories_timeseries(
+                conn=RecordingConn(),
+                fq_table=lambda table: table,
+                bank_id="b",
+                time_field="mentioned_at",
+                trunc="hour",
+                since=start,
+                tag_groups=scope,
+            )
+            await counts.stats_summary(
+                conn=RecordingConn(),
+                fq_table=lambda table: table,
+                bank_id="b",
+                start=start,
+                end=datetime(2027, 1, 1, tzinfo=timezone.utc),
+                entity_limit=50,
+                tag_groups=scope,
+            )
+
+        with patch("hindsight_api.engine.schema._is_oracle", return_value=True):
+            asyncio.run(summarise())
+
+        assert len(statements) == 6
+        for sql in statements:
+            assert not re.search(r"\$\d", sql), sql
+            assert "mu.EXISTS" not in sql and "mu.NOT" not in sql and "d.EXISTS" not in sql, sql
+            assert "date_trunc" not in sql and "unnest" not in sql, sql
+        assert "TRUNC(CAST(COALESCE(mentioned_at, created_at) AS DATE), 'HH24')" in statements[0]
+        assert any("CROSS APPLY JSON_TABLE(d.tags" in sql for sql in statements)

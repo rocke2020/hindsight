@@ -5,6 +5,9 @@ before daemon startup, causing environment variables to be ignored.
 """
 
 import json
+import os
+import stat
+import sys
 from pathlib import Path
 
 import pytest
@@ -678,6 +681,30 @@ def test_configure_from_env_accepts_github_copilot_without_api_key(temp_home, mo
     assert not any(line.startswith("HINDSIGHT_API_LLM_API_KEY=") for line in active_lines)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_configure_from_env_writes_config_owner_only(temp_home, monkeypatch):
+    """The default config holds the API key: it must be 0600 from creation (#7053).
+
+    chmod is a no-op here, so only a file created 0600 (not chmodded after the
+    key was written) passes.
+    """
+    from hindsight_embed import cli
+
+    config_dir = temp_home / ".hindsight"
+    monkeypatch.setattr(cli, "CONFIG_DIR", config_dir)
+    monkeypatch.setattr(cli, "CONFIG_FILE", config_dir / "embed")
+    monkeypatch.setenv("HINDSIGHT_API_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("HINDSIGHT_API_LLM_API_KEY", "sk-test")
+    monkeypatch.setattr(os, "chmod", lambda *a, **k: None)
+    old_umask = os.umask(0o022)
+    try:
+        assert cli._do_configure_from_env() == 0
+    finally:
+        os.umask(old_umask)
+
+    assert stat.S_IMODE((config_dir / "embed").stat().st_mode) == 0o600
+
+
 def _windows_scripts_dir(tmp_path: Path, *, with_pythonw: bool) -> Path:
     """Build a fake Windows venv Scripts dir with hindsight-api.exe.
 
@@ -930,6 +957,8 @@ def _capture_daemon_env(manager, profile: str, config: dict) -> dict[str, str]:
         patch("hindsight_embed.daemon_embed_manager.subprocess.Popen", side_effect=fake_popen),
         patch("hindsight_embed.daemon_embed_manager.time.sleep"),
         patch.object(manager, "_clear_port", return_value=True),
+        # Popen is stubbed, so the process lookup this would run must not be.
+        patch.object(manager, "_wait_for_previous_daemon_exit"),
         patch.object(manager, "_find_api_command", return_value=["hindsight-api"]),
         patch.object(manager, "is_running", side_effect=fake_is_running),
     ):
@@ -1026,3 +1055,30 @@ def test_configure_from_env_persists_every_api_var(temp_home, monkeypatch):
     assert "HINDSIGHT_API_LLM_BASE_URL=https://maas-api.example.com/v1" in active
     assert "HINDSIGHT_API_EMBEDDINGS_PROVIDER=tei" in active
     assert not any(line.startswith("HINDSIGHT_EMBED_API_URL=") for line in active)
+
+
+def test_api_database_url_is_not_replaced_by_pg0(temp_home, monkeypatch):
+    """Regression test for issue #6065.
+
+    On a Windows zh-CN machine pg0 cannot start, and the user's
+    HINDSIGHT_API_DATABASE_URL (in the shell or the profile) was overwritten
+    with the profile's pg0 URL, so there was no way to use an external server.
+    """
+    from hindsight_embed.daemon_embed_manager import DaemonEmbedManager
+
+    monkeypatch.delenv("HINDSIGHT_EMBED_API_DATABASE_URL", raising=False)
+    external = "postgresql://postgres:postgres@127.0.0.1:5433/postgres"
+
+    _write_profile(temp_home, "coding-agent", f"HINDSIGHT_API_DATABASE_URL={external}\n")
+    monkeypatch.delenv("HINDSIGHT_API_DATABASE_URL", raising=False)
+    env = _capture_daemon_env(DaemonEmbedManager(), "coding-agent", {})
+    assert env["HINDSIGHT_API_DATABASE_URL"] == external
+
+    _write_profile(temp_home, "coding-agent", "")
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", external)
+    env = _capture_daemon_env(DaemonEmbedManager(), "coding-agent", {})
+    assert env["HINDSIGHT_API_DATABASE_URL"] == external
+
+    monkeypatch.delenv("HINDSIGHT_API_DATABASE_URL")
+    env = _capture_daemon_env(DaemonEmbedManager(), "coding-agent", {})
+    assert env["HINDSIGHT_API_DATABASE_URL"].startswith("pg0://")

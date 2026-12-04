@@ -45,7 +45,7 @@ async def test_every_model_call_carries_the_exchanged_token(wif_client, stubs, l
 
     response = await wif_client.arecall(bank_id=bank_id, query="Who keeps bees in Ljubljana?")
     assert [result.text for result in response.results] == [
-        "Quillon Ashgrove keeps bees on a rooftop in Ljubljana | Involving: Quillon Ashgrove"
+        "Quillon Ashgrove keeps bees on a rooftop in Ljubljana | Where: Ljubljana | Involving: Quillon Ashgrove"
     ]
 
     # The server presented its identity token, with the federation it was configured for.
@@ -60,7 +60,9 @@ async def test_every_model_call_carries_the_exchanged_token(wif_client, stubs, l
     # API key header beside it.
     issued = {exchange.access_token for exchange in exchanges}
     # `anthropic-version` marks a call that came in through /v1/messages, i.e. from this server.
-    extraction_calls = [call for call in llm.calls if "Quillon" in call.all_text and "anthropic-version" in call.headers]
+    extraction_calls = [
+        call for call in llm.calls if "Quillon" in call.all_text and "anthropic-version" in call.headers
+    ]
     assert len(extraction_calls) == 1
     (call,) = extraction_calls
     assert call.api_key in issued

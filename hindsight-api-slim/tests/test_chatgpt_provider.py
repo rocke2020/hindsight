@@ -12,7 +12,6 @@ import asyncio
 import base64
 import hashlib
 import json
-import socket
 import stat
 import time
 from datetime import UTC, datetime, timedelta
@@ -26,6 +25,7 @@ import pytest
 from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from hindsight_api.engine.llm_interface import ProviderContentPolicyError
 from hindsight_api.config import PROVIDER_DEFAULT_MODELS, clear_config_cache
 from hindsight_api.engine.llm_interface import ProviderRateLimitResetError
 from hindsight_api.engine.llm_wrapper import create_llm_provider, requires_api_key
@@ -33,6 +33,7 @@ from hindsight_api.engine.providers import chatgpt_auth as auth
 from hindsight_api.engine.providers import chatgpt_llm as plan
 from hindsight_api.engine.providers.chatgpt_llm import ChatGPTLLM, ChatGPTRequestError
 from hindsight_api.engine.providers.openai_responses_llm import RetryableResponsesError
+from hindsight_api.engine.providers.tools_via_schema import ResponseSchema, schema_format
 from tests.aiohttp_stub import stub_server
 
 ISSUED_CLIENT_ID = "oaiapp_test123"
@@ -76,12 +77,6 @@ def _write(home: Path, cred: dict[str, Any]) -> Path:
     path = home / auth.CREDENTIAL_FILE
     auth.write_credential(path, auth.ChatGPTCredential.model_validate(cred))
     return path
-
-
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 @pytest.fixture
@@ -316,7 +311,6 @@ async def _drive_login(
     """
     key, jwks = rsa_jwks
     seen: dict[str, Any] = {"printed": [], "stray_statuses": []}
-    port = _free_port()
     async with stub_server(_issuer_handler(key, jwks, seen, scope=scope)) as base:
         point_auth_at(base)
 
@@ -339,7 +333,7 @@ async def _drive_login(
 
         credential = await auth.login(
             tmp_path,
-            port=port,
+            port=0,  # any free port; the redirect URI carries the bound one
             open_browser=browser,
             out=seen["printed"].append,
             enable_plan_usage=enable_plan_usage,
@@ -378,7 +372,6 @@ async def test_login_registers_exchanges_and_saves(tmp_path, point_auth_at, rsa_
 
 async def test_login_keeps_issued_client_id_when_exchange_fails(tmp_path, point_auth_at, rsa_jwks):
     """A failed first registration must not leave the next login registering a second client."""
-    port = _free_port()
 
     async def handler(request: web.Request) -> web.StreamResponse:
         return web.json_response({"error": "invalid_grant"}, status=400)
@@ -400,7 +393,7 @@ async def test_login_keeps_issued_client_id_when_exchange_fails(tmp_path, point_
             return True
 
         with pytest.raises(auth.ChatGPTAuthError, match="Code exchange failed"):
-            await auth.login(tmp_path, port=port, open_browser=browser, out=lambda _line: None)
+            await auth.login(tmp_path, port=0, open_browser=browser, out=lambda _line: None)
         await task["t"]
     stored = auth.read_credential(tmp_path / auth.CREDENTIAL_FILE)
     assert stored.client_id == ISSUED_CLIENT_ID and not stored.is_active
@@ -782,21 +775,54 @@ async def test_call_streams_to_completion_and_shapes_request(make_llm):
     assert upstream.auth_headers[0] == f"Bearer {stored_token}"
 
 
-async def test_call_with_tools_parses_function_calls(make_llm):
-    call_item = {
-        "type": "function_call",
-        "id": "fc1",
-        "call_id": "call_1",
-        "name": "recall",
-        "arguments": '{"query": "x"}',
-        "status": "completed",
+async def test_a_tool_turn_schema_is_sent_as_text_format_and_returns_the_dict(make_llm):
+    """Reflect's tool turns go through ``call`` with a raw JSON schema; no tools are sent."""
+    schema = {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+        "additionalProperties": False,
     }
-    upstream = _Upstream([(200, _completed([call_item]))])
+    item = {**_TEXT_ITEM, "content": [{"type": "output_text", "text": '{"query": "x"}', "annotations": []}]}
+    upstream = _Upstream([(200, _completed([item]))])
     llm = await make_llm(upstream)
-    tools = [{"type": "function", "function": {"name": "recall", "parameters": {"type": "object"}}}]
-    result = await llm.call_with_tools(messages=[{"role": "user", "content": "q"}], tools=tools, max_retries=0)
-    assert [(c.id, c.name, c.arguments) for c in result.tool_calls] == [("call_1", "recall", {"query": "x"})]
-    assert upstream.requests[0]["tools"] == [{"type": "function", "name": "recall", "parameters": {"type": "object"}}]
+    result = await llm.call(
+        messages=[{"role": "user", "content": "q"}],
+        response_format=schema_format(ResponseSchema(name="recall", schema=schema)),
+        strict_schema=True,
+        skip_validation=True,
+        max_retries=0,
+    )
+    assert result.content == {"query": "x"}
+    sent = upstream.requests[0]
+    assert sent["text"]["format"]["schema"] == schema
+    assert not {"tools", "tool_choice"} & sent.keys()
+
+
+async def test_only_the_final_answer_message_is_the_reply(make_llm):
+    """A commentary preamble and the final answer are both JSON under a strict schema;
+    the SDK's ``output_text`` joins them into "Extra data" (#6347)."""
+    schema = {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+        "additionalProperties": False,
+    }
+
+    def message(item_id: str, phase: str, text: str) -> dict[str, Any]:
+        content = [{"type": "output_text", "text": text, "annotations": []}]
+        return {**_TEXT_ITEM, "id": item_id, "phase": phase, "content": content}
+
+    output = [message("m1", "commentary", '{"query": "draft"}'), message("m2", "final_answer", '{"query": "x"}')]
+    llm = await make_llm(_Upstream([(200, _completed(output))]))
+    result = await llm.call(
+        messages=[{"role": "user", "content": "q"}],
+        response_format=schema_format(ResponseSchema(name="recall", schema=schema)),
+        strict_schema=True,
+        skip_validation=True,
+        max_retries=0,
+    )
+    assert result.content == {"query": "x"}
 
 
 async def test_usage_limit_in_stream_defers(make_llm):
@@ -838,8 +864,9 @@ async def test_unsupported_capability_is_not_retried(make_llm):
     assert len(upstream.requests) == 1
 
 
-async def test_usage_unavailable_in_stream_retries(make_llm):
-    upstream = _Upstream([(200, _failed("subscription_sharing_usage_unavailable")), (200, _completed())])
+@pytest.mark.parametrize("code", ["subscription_sharing_usage_unavailable", "server_is_overloaded"])
+async def test_transient_stream_failure_retries(make_llm, code):
+    upstream = _Upstream([(200, _failed(code)), (200, _completed())])
     llm = await make_llm(upstream)
     result = await llm.call(messages=[{"role": "user", "content": "hi"}], max_retries=2, initial_backoff=0.01)
     assert result.content == "hello"
@@ -995,10 +1022,11 @@ async def test_stray_callbacks_do_not_abort_pending_login(tmp_path, point_auth_a
     [({"code": "c"}, "Sign-in received"), ({"error": "access_denied"}, "Sign-in not completed")],
 )
 async def test_callback_page_is_self_contained_html(query, heading):
-    port = _free_port()
-    wait = await auth._start_callback_listener(port, timeout=5, expected_state="s1")
+    listener = await auth._start_callback_listener(0, timeout=5, expected_state="s1")
     async with aiohttp.ClientSession() as session:
-        async with session.get(f"http://127.0.0.1:{port}{auth.CALLBACK_PATH}", params={**query, "state": "s1"}) as resp:
+        async with session.get(
+            f"http://127.0.0.1:{listener.port}{auth.CALLBACK_PATH}", params={**query, "state": "s1"}
+        ) as resp:
             page = await resp.text()
             assert resp.status == 200
             assert resp.content_type == "text/html"
@@ -1006,7 +1034,7 @@ async def test_callback_page_is_self_contained_html(query, heading):
             assert resp.headers["Referrer-Policy"] == "no-referrer"
     assert heading in page
     assert "http" not in page  # nothing loaded from elsewhere
-    assert (await wait())["state"] == "s1"
+    assert (await listener.wait())["state"] == "s1"
 
 
 def test_parse_callback_rejects_non_ascii_state_without_type_error():
@@ -1104,3 +1132,26 @@ async def test_provider_cleanup_keeps_shared_manager_usable(make_llm):
     result = await second.call(messages=[{"role": "user", "content": "hi"}], max_retries=0)
     assert result.content == "hello"
     assert len(upstream.refresh_forms) == 1
+
+
+def test_lost_session_names_the_refresh_error_that_cleared_it(tmp_path):
+    # What a refresh rejected with invalid_grant leaves behind (#6095).
+    _write(tmp_path, _credential(access_token=None, refresh_token=None, last_auth_error="invalid_grant"))
+    with pytest.raises(auth.ChatGPTLoginRequiredError, match="last token refresh failed with invalid_grant"):
+        auth.ChatGPTAuth.from_home(tmp_path)
+
+
+async def test_a_content_filter_block_is_a_refusal_sent_once(make_llm):
+    """#6503: a stream that ends incomplete on the content filter is permanent, not retried."""
+    blocked = _sse(
+        {
+            "type": "response.incomplete",
+            "sequence_number": 1,
+            "response": _response([], status="incomplete", incomplete_details={"reason": "content_filter"}),
+        }
+    )
+    upstream = _Upstream([(200, blocked)])
+    llm = await make_llm(upstream)
+    with pytest.raises(ProviderContentPolicyError):
+        await llm.call(messages=[{"role": "user", "content": "hi"}], max_retries=2)
+    assert len(upstream.requests) == 1

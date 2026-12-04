@@ -87,8 +87,9 @@ point at pool exhaustion, a slow query at the database itself:
 :::warning Never point a liveness probe at a dependency check
 A liveness failure means "restart this process." If your liveness probe checks the
 database, then a slow database restarts every pod at once: in-flight requests are
-dropped, claimed async operations are requeued with `retry_count` incremented
-toward the permanent-failure cliff, and each restarted pod reconnects to re-warm
+dropped, claimed async operations start over on another pod (and a pod killed
+before it hands them back charges each one a retry toward the permanent-failure
+cliff), and each restarted pod reconnects to re-warm
 its pool against a database that is already struggling. Readiness failing is the
 correct response — it takes the pod out of the Service and puts it back when the
 database recovers.
@@ -120,7 +121,12 @@ only on deployments with few banks or tenants. The backlog gauges always carry `
 - `source`: Where the operation was triggered from (`api`, `reflect`, `internal`, `worker`)
 - `budget`: Budget level if specified (`low`, `mid`, `high`)
 - `max_tokens`: Max tokens if specified
-- `success`: Whether the operation succeeded (`true`, `false`)
+- `success`: How the operation ended: `true`, `false`, `cancelled` when the client disconnected
+  before a recall or reflect finished, or `rejected` when it was refused before it ran (an
+  [operation validator](./extensions.md#rejecting-an-operation) rejected it, or the caller's tag
+  scope does not allow it). Neither a cancellation nor a rejection is a failure, so
+  `success="false"` stays a server-side signal; the `cancelled` duration shows how long clients
+  waited before giving up.
 - `memories_backend`: The store serving the bank, when the memories extension names one
   (`MemoriesExtension.backend_name_for`). Absent by default, so existing series are unchanged; a
   deployment whose banks live in different stores uses it to compare their latency without
@@ -383,9 +389,12 @@ Supports any OTLP-compatible backend (Grafana LGTM, Langfuse, OpenLIT, DataDog, 
 - `gen_ai.operation.name` - Always `"chat"`
 - `gen_ai.provider.name` - Provider (`openai`, `anthropic`, `google`, etc.)
 - `gen_ai.request.model` - Model name
-- `gen_ai.usage.input_tokens` - Input tokens
+- `gen_ai.usage.input_tokens` - Input tokens, cached ones included
 - `gen_ai.usage.output_tokens` - Output tokens
+- `gen_ai.usage.cache_read.input_tokens` - Cached input tokens, already counted in `input_tokens` (only when the provider reports them)
+- `gen_ai.usage.reasoning_tokens` - Reasoning tokens (only when the provider reports them)
 - `hindsight.scope` - LLM call purpose (`memory`, `reflect`, `consolidation`, etc.)
+- `hindsight.bank_id` - Memory bank ID. Every span started inside a bank operation carries it, so a collector can route spans, and their token usage, per bank
 
 **Events:**
 - `gen_ai.client.inference.operation.details` - Full prompts and completions
@@ -404,4 +413,10 @@ Standalone worker processes honour the same `HINDSIGHT_API_OTEL_*` variables as 
 
 Give the worker its own `HINDSIGHT_API_OTEL_SERVICE_NAME` to separate it from the API in your tracing backend. When left unset, workers report themselves as `hindsight-worker`.
 
-Worker spans are currently their own traces: a background operation is not linked to the request that queued it, because it runs long after that request has returned.
+A background operation queued by a request carries that request's trace context, so the worker's spans continue the caller's trace. Work the server schedules on its own (such as consolidation) starts a trace of its own.
+
+### Joining Model-Call History to a Trace
+
+When [LLM request tracing](./configuration#llm-request-tracing) is on, every recorded model call also stores the distributed trace it ran in as `metadata.otel_trace_id` (32 lowercase hex characters). It is written for any valid trace context, sampled or not, including the one a worker resumed for queued work, so it does not depend on your sampling rate. Filter the history by it with `GET /v1/default/banks/{bank_id}/llm-requests?otel_trace_id=<trace id>`.
+
+The row's own `trace_id` is unchanged: it groups the calls of one operation run, and several runs can share one distributed trace.

@@ -11,8 +11,7 @@ import logging
 import re
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from types import SimpleNamespace
+from datetime import datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
@@ -27,17 +26,20 @@ from ..llm_wrapper import (
     AnyLLMProvider,
     OutputTooLongError,
     parse_llm_json,
+    reask_messages,
     sanitize_llm_output,
     sanitize_value,
 )
 from ..operation_metadata import RetainExtractionErrors
 from ..remote_retry import status_code_of
-from ..response_models import TokenUsage
-from ..stored_dates import is_placeholder_date
+from ..response_models import BATCH_TERMINAL_FAILURE_STATUSES, BatchRequest, BatchResult, LLMCallResult, TokenUsage
+from ..stored_dates import bank_timezone, is_placeholder_date
 from ..structured_output import provider_json_schema, strict_json_schema
+from ..token_encoding import count_tokens, truncate_to_tokens
 from . import attachment_content
 
 if TYPE_CHECKING:
+    from ...config import HindsightConfig
     from .attachment_store import AttachmentLoader
 from .entity_labels import (
     EntityLabelsConfig,
@@ -149,7 +151,9 @@ def _coerce_entity_strings(v: Any) -> Any:
     prompt; the object form is still unwrapped here for models that learned it
     and for in-flight batch jobs.
 
-    Returns non-list input untouched so pydantic reports the type error itself.
+    Bare numbers become strings and other non-string items are dropped, so one
+    malformed entity can't fail the whole chunk. Returns non-list input
+    untouched so pydantic reports the type error itself.
     """
     if v is None:
         return []
@@ -161,8 +165,12 @@ def _coerce_entity_strings(v: Any) -> Any:
             text = item.get("text")
             if isinstance(text, str):
                 coerced.append(text)
-        else:
+        elif isinstance(item, str):
             coerced.append(item)
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            # Some models emit bare numbers ("2026", a port). Keep them as text;
+            # passing the int on crashed the whole chunk on `.lower()` (#6443).
+            coerced.append(str(item))
     return coerced
 
 
@@ -318,8 +326,8 @@ class FactExtractionResponse(BaseModel):
 # this small still overflows the model's output cap, the cause is degenerate or
 # looping model output rather than genuinely dense input, and halving it just
 # recurses toward a single character. A few-hundred-character floor bounds that
-# runaway (an all-sizes-overflow 3000-char chunk drops in ~17 extraction calls
-# instead of ~5000) while staying well under any chunk that legitimately holds
+# runaway (an all-sizes-overflow 3000-char chunk fails the retain after ~17 extraction
+# calls instead of ~5000) while staying well under any chunk that legitimately holds
 # enough facts to exceed the cap.
 _MIN_SPLIT_CHUNK_CHARS = 500
 
@@ -821,14 +829,14 @@ def iter_chunks(
     if isinstance(parsed, dict):
         # A single JSON object — e.g. one JSONL line handed back to the extractor
         # after the producer already pre-chunked it. It is one structured unit:
-        # keep it whole up to the structured limit, else split it as text within
-        # the chunk budget. Without this, a lone object (one line, so _chunk_jsonl
-        # declines) would fall through to plain-text splitting and re-split a chunk
+        # keep it whole up to the structured limit, else split it into objects
+        # that keep its other fields, within the chunk budget. Without this, a
+        # lone object (one line, so _chunk_jsonl declines) would fall through to plain-text splitting and re-split a chunk
         # the producer deliberately kept whole — breaking idempotency (issue #2301).
         if len(text) <= structured_limit:
             yield text
         else:
-            yield from _iter_recursive_splits(text, max_chars, _RECURSIVE_TEXT_SEPARATORS)
+            yield from _iter_oversized_object(text, max_chars)
         return
 
     # Try to parse as JSONL (newline-delimited JSON objects, e.g. session logs)
@@ -886,6 +894,125 @@ def chunk_text(
     )
 
 
+# How much of each piece of a split entry may be the repeated envelope (the fields kept
+# on every piece). An earlier attempt (#4488) copied the envelope into every piece with no
+# bound; it was rejected because the envelope could take half of each chunk and double the
+# chunks sent to extraction. Above this share the entry is split as plain text instead.
+_MAX_ENVELOPE_SHARE = 0.25
+
+# Where a long string may be cut, most- to least-preferred. A cut only counts if it keeps
+# at least half the piece; otherwise the string is cut at the size limit.
+_STRING_CUT_SEPARATORS = ("\n\n", "\n", ". ", "! ", "? ", "; ", ", ", " ")
+
+
+def _dumps(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _split_string(text: str, budget: int) -> list[str] | None:
+    """Cut ``text`` into pieces whose JSON form (quotes and escapes included) fits ``budget``.
+
+    Lossless: the pieces join back to ``text``. ``None`` when not even one character fits.
+    """
+    pieces: list[str] = []
+    while text:
+        # Longest prefix that fits. The serialized length grows by at least one with every
+        # character, so the prefix is never longer than the budget.
+        low, high = 0, min(len(text), budget)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if len(_dumps(text[:mid])) <= budget:
+                low = mid
+            else:
+                high = mid - 1
+        if low == 0:
+            return None
+        if low < len(text):
+            for separator in _STRING_CUT_SEPARATORS:
+                at = text.rfind(separator, 0, low)
+                if at >= 0 and at + len(separator) > low // 2:
+                    low = at + len(separator)
+                    break
+        pieces.append(text[:low])
+        text = text[low:]
+    return pieces
+
+
+def _split_json_value(value: object, budget: int, floor: float) -> list | None:
+    """Split a JSON value into pieces of the same shape, each serializing within ``budget``.
+
+    A dict keeps all its fields on every piece and splits only its largest one. A list is
+    cut between items, packing whole items together; an item too big alone is split on its
+    own and keeps its own fields. A string is cut as text. ``None`` when the value cannot
+    be split within budget, or when what is repeated on every piece would leave less than
+    ``floor`` characters for the content itself.
+    """
+    if len(_dumps(value)) <= budget:
+        return [value]
+    if budget < floor:
+        return None
+    if isinstance(value, str):
+        return _split_string(value, budget)
+    if isinstance(value, list):
+        pieces: list[list] = []
+        group: list = []
+        group_size = 2  # "[]"
+        for item in value:
+            item_size = len(_dumps(item))
+            added = item_size + (2 if group else 0)  # ", " between items
+            if group and group_size + added > budget:
+                pieces.append(group)
+                group, group_size = [], 2
+                added = item_size
+            if group_size + added <= budget:
+                group.append(item)
+                group_size += added
+                continue
+            # Too big even alone: split it, each part in a list of its own.
+            parts = _split_json_value(item, budget - 2, floor)
+            if parts is None:
+                return None
+            pieces.extend([part] for part in parts)
+        if group:
+            pieces.append(group)
+        return pieces
+    if isinstance(value, dict) and value:
+        key = max(value, key=lambda k: len(_dumps(value[k])))
+        inner = value[key]
+        if not isinstance(inner, str | list | dict):
+            return None  # a huge number or bool cannot be split
+        empty: object = "" if isinstance(inner, str) else [] if isinstance(inner, list) else {}
+        envelope = len(_dumps({**value, key: empty})) - len(_dumps(empty))
+        parts = _split_json_value(inner, budget - envelope, floor)
+        if parts is None:
+            return None
+        return [{**value, key: part} for part in parts]
+    return None
+
+
+def _split_structured_entry(entry: object, limit: int) -> list | None:
+    """Split one oversized JSON entry (a conversation turn, a JSONL line) into valid pieces.
+
+    Every piece keeps the entry's other fields (role, timestamp, ids, a tool call's path),
+    so extraction knows who is speaking and when in every piece, not only the first one
+    (issues #6963, #2548). Each piece serializes within ``limit``. ``None`` when the entry
+    cannot be split that way; the caller then splits it as plain text, as before.
+    """
+    return _split_json_value(entry, limit, floor=limit * (1 - _MAX_ENVELOPE_SHARE))
+
+
+def _iter_oversized_object(text: str, limit: int) -> Iterator[str]:
+    """Split one oversized JSON object (a JSONL line) into objects that keep its other fields.
+
+    Falls back to the plain-text split when it cannot be split that way.
+    """
+    pieces = _split_structured_entry(sanitize_value(json.loads(text)), limit)
+    if pieces is None:
+        yield from _iter_recursive_splits(text, limit, _RECURSIVE_TEXT_SEPARATORS)
+    else:
+        yield from (_dumps(piece) for piece in pieces)
+
+
 def _iter_conversation_chunks(turns: list[dict], max_chars: int, structured_limit: int) -> Iterator[str]:
     """
     Chunk a conversation array at turn boundaries, preserving complete turns.
@@ -916,15 +1043,21 @@ def _iter_conversation_chunks(turns: list[dict], max_chars: int, structured_limi
         turn_unit_size = len(turn_json)
         turn_size = turn_unit_size + 1  # +1 for comma
 
-        # A turn too large to keep whole even alone: flush, then split it as
-        # text. Fragment within min(structured_limit, max_chars) so no fragment
-        # exceeds the chunk budget — otherwise a downstream re-chunk would split
-        # it again and collide on chunk_id (issue #2301).
+        # A turn too large to keep whole even alone: flush, then split it into
+        # one-turn arrays that each keep the turn's role and other fields, or as
+        # plain text when it cannot be split that way. Fragment within
+        # min(structured_limit, max_chars) so no fragment exceeds the chunk budget
+        # — otherwise a downstream re-chunk would split it again and collide on
+        # chunk_id (issue #2301).
         if turn_unit_size > structured_limit:
             yield from _flush()
-            for fragment in _iter_recursive_splits(
-                turn_json, min(structured_limit, max_chars), _RECURSIVE_TEXT_SEPARATORS
-            ):
+            fragment_limit = min(structured_limit, max_chars)
+            pieces = _split_structured_entry(turn, fragment_limit - 2)  # 2 for "[]"
+            if pieces is None:
+                fragments = _iter_recursive_splits(turn_json, fragment_limit, _RECURSIVE_TEXT_SEPARATORS)
+            else:
+                fragments = (_dumps([piece]) for piece in pieces)
+            for fragment in fragments:
                 emitted = True
                 yield fragment
             continue
@@ -1020,13 +1153,13 @@ def _iter_jsonl_chunks(text: str, max_chars: int, structured_limit: int) -> Iter
         line_unit_size = len(line)
         line_size = len(line) + 1  # +1 for the joining newline
 
-        # A line too large to keep whole even alone: flush, then split it as
-        # text. Fragment within min(structured_limit, max_chars) so no fragment
+        # A line too large to keep whole even alone: flush, then split it into
+        # objects that keep its other fields (or as text). Fragment within min(structured_limit, max_chars) so no fragment
         # exceeds the chunk budget — otherwise a downstream re-chunk would split
         # it again and collide on chunk_id (issue #2301).
         if line_unit_size > structured_limit:
             yield from _flush()
-            yield from _iter_recursive_splits(line, min(structured_limit, max_chars), _RECURSIVE_TEXT_SEPARATORS)
+            yield from _iter_oversized_object(line, min(structured_limit, max_chars))
             continue
 
         # If adding this line would exceed the limit and we have lines, flush.
@@ -1059,6 +1192,22 @@ def _iter_jsonl_chunks(text: str, max_chars: int, structured_limit: int) -> Iter
 # Italian facts" also fixed luna, but pushed gemini-2.5-flash-lite to translate Japanese
 # into English in 10/10 runs (the #181 priming effect). Shorter too: 31 tokens, from 67.
 _DEFAULT_LANGUAGE_RULE = """LANGUAGE: Write every fact in the same language and script as the input text. Never translate. Names, identifiers, code, and quoted text stay verbatim."""
+
+# The same rule restated after the content, in the per-request message. Gemma 4 read the
+# English around a short input (the prompt, "user:"/"assistant:" labels) as its language:
+# a 3-line Spanish chat came back as English facts in 4 of 12 samples, and in none with
+# this line, while English, Italian, Japanese, German and Chinese inputs held 12/12 either
+# way. Selected by default_language_section() like the rule above, so it disappears when
+# an output language is configured.
+_LANGUAGE_REMINDER = "Write each fact in the language the Content above is written in."
+
+# Custom mode's instructions sit in the system prompt, after a generic "extract significant
+# facts" opening, and Gemma 4 kept following the opening: told "extract ONLY action items",
+# it still stored "morale is high" in 15 of 16 samples, and in 0 of 16 with this line after
+# the content.
+_CUSTOM_INSTRUCTIONS_REMINDER = (
+    "Extract only what the extraction instructions above ask for. Anything they leave out must not become a fact."
+)
 
 
 # Base prompt template (shared by concise and custom modes)
@@ -1133,6 +1282,7 @@ SELECTIVITY - CRITICAL (Reduces 90% of unnecessary output)
 ONLY extract facts that are:
 ✅ Personal info: names, relationships, roles, background
 ✅ Preferences: likes, dislikes, habits, interests (e.g., "Alice likes coffee")
+   An instruction for the task at hand is a decision, not a preference: keep what it was for (e.g., "For the billing service, user chose Postgres", not "User prefers Postgres")
 ✅ Significant events: milestones, decisions, achievements, changes
 ✅ Plans/goals: future intentions, deadlines, commitments
 ✅ Expertise: skills, knowledge, certifications, experience
@@ -1451,7 +1601,16 @@ def _build_labels_prompt_section(labels_cfg: EntityLabelsConfig | list | None, f
         lines.append("")
 
     if has_classification_attrs:
-        lines.append("Only assign labels when clearly applicable. Leave null/empty if the fact does not match.")
+        lines.append(
+            "Fill a label whenever the content gives a value for it, even when the same words are also "
+            "in the fact text or in 'entities'. Leave it null/empty only when the content gives none."
+        )
+        if any(attr.type in ("text", "multi-text") for attr in labels_cfg.attributes):
+            lines.append(
+                'Example: for a group that collects names, the text "we run PostgreSQL, which everyone calls '
+                'Postgres or PG" gives ["PostgreSQL", "Postgres", "PG"] for that group, while entities can still '
+                'list "PostgreSQL".'
+            )
         lines.append("")
 
     # Add structured entity types (map groups)
@@ -1601,7 +1760,7 @@ def _build_extraction_prompt_and_schema(config) -> ExtractionPrompt:
     # {custom_instructions}, and ``str.format`` ignores a keyword no template mentions, so
     # all four can be filled by one call.
     custom_instructions = ""
-    if extraction_mode == "custom" and config.retain_custom_instructions:
+    if _uses_custom_instructions(config):
         base_prompt = CUSTOM_FACT_EXTRACTION_PROMPT
         custom_instructions = escape_for_prompt(config.retain_custom_instructions)
     elif extraction_mode == "verbose":
@@ -1747,6 +1906,8 @@ def build_chunk_prompt_parts(
     metadata: dict[str, str] | None = None,
     agent_name: str | None = None,
     extraction_prompt: ExtractionPrompt | None = None,
+    context_before: str = "",
+    context_after: str = "",
 ) -> ChunkPromptParts:
     """Render the extraction messages for one chunk without calling the LLM.
 
@@ -1769,12 +1930,21 @@ def build_chunk_prompt_parts(
         metadata,
         agent_name,
         mission_preamble=_retain_mission_preamble(config),
+        output_language=config.llm_output_language,
+        custom_instructions=_uses_custom_instructions(config),
+        context_before=context_before,
+        context_after=context_after,
     )
     return ChunkPromptParts(
         system_prompt=extraction_prompt.system_prompt,
         user_message=user_message,
         response_schema=extraction_prompt.response_schema,
     )
+
+
+def _uses_custom_instructions(config: "HindsightConfig") -> bool:
+    """Whether the system prompt carries custom instructions: custom mode with some configured."""
+    return config.retain_extraction_mode == "custom" and bool(config.retain_custom_instructions)
 
 
 def _retain_mission_preamble(config) -> str:
@@ -1822,6 +1992,54 @@ def _numbering_phrase(count: int) -> str:
     return "1" if count <= 1 else f"1 to {count}"
 
 
+_NEIGHBOUR_RULE = (
+    "CONTEXT ONLY — NOT part of this chunk. Its facts are extracted from its own chunk, so extracting "
+    "them here stores them twice. Use it only to understand what the Content refers to: a reply to a "
+    "question or a list, a choice between options, a pronoun or a name."
+)
+# Repeated after the Content, next to where the model starts answering: with the rule only in the
+# headers, the model still extracted facts from the context (test_chunk_neighbour_context_llm.py).
+_NEIGHBOUR_REMINDER = (
+    "\n\nExtract facts ONLY from what the Content says. Anything that appears only in the CONTEXT ONLY "
+    "sections is not a fact of this chunk, even when it is about the user. Write each fact from the "
+    "Content so it makes sense on its own, naming what it refers to (the option chosen, the item "
+    "approved, the person meant) instead of 'option 1', 'the cheaper one' or 'her'."
+)
+_NEIGHBOUR_BEFORE_HEADER = f"BEFORE THIS CHUNK (the end of the previous chunk of the same document). {_NEIGHBOUR_RULE}"
+_NEIGHBOUR_AFTER_HEADER = f"AFTER THIS CHUNK (the start of the next chunk of the same document). {_NEIGHBOUR_RULE}"
+
+
+@dataclass(frozen=True)
+class _Neighbours:
+    before: str
+    after: str
+
+
+def _neighbour_context(limit: int, before: str, after: str) -> _Neighbours:
+    """The neighbouring text to show around a chunk, trimmed to ``limit`` tokens on each side.
+
+    The END of what came before and the START of what comes after: the part next to the boundary.
+    """
+    if limit <= 0:
+        return _Neighbours("", "")
+    # The tail of `before`: cut the head that leaves `limit` tokens, keep the rest.
+    total = count_tokens(before)
+    head = truncate_to_tokens(before, total - limit).text if total > limit else ""
+    return _Neighbours(before[len(head) :], truncate_to_tokens(after, limit).text)
+
+
+def _chunk_neighbours(limit: int, chunks: list[str], before: str, after: str) -> list[_Neighbours]:
+    """Each chunk's neighbours: the text's own chunks, and at the ends what surrounds the text."""
+    return [
+        _neighbour_context(
+            limit,
+            chunks[i - 1] if i > 0 else before,
+            chunks[i + 1] if i + 1 < len(chunks) else after,
+        )
+        for i in range(len(chunks))
+    ]
+
+
 def _build_user_message(
     chunk: str,
     chunk_index: int,
@@ -1831,6 +2049,10 @@ def _build_user_message(
     metadata: dict[str, str] | None = None,
     agent_name: str | None = None,
     mission_preamble: str = "",
+    output_language: str | None = None,
+    custom_instructions: bool = False,
+    context_before: str = "",
+    context_after: str = "",
 ) -> str:
     """Build user message for fact extraction.
 
@@ -1905,14 +2127,26 @@ def _build_user_message(
             "when the fact could not be stated without looking at it."
         )
 
+    from hindsight_api.engine.prompt_utils import default_language_section
+
+    reminder = default_language_section(_LANGUAGE_REMINDER, output_language).rstrip()
+    reminders = [r for r in (reminder, _CUSTOM_INSTRUCTIONS_REMINDER if custom_instructions else "") if r]
+    reminders_section = "".join(f"\n\n{r}" for r in reminders)
+
+    before_section = (
+        f"\n\n{_NEIGHBOUR_BEFORE_HEADER}\n<<<\n{_sanitize_text(context_before)}\n>>>" if context_before else ""
+    )
+    after_section = f"\n\n{_NEIGHBOUR_AFTER_HEADER}\n<<<\n{_sanitize_text(context_after)}\n>>>" if context_after else ""
+    reminder_section = _NEIGHBOUR_REMINDER if context_before or context_after else ""
+
     return f"""{mission_preamble}Extract facts from the following chunk.
 
 Chunk: {chunk_index + 1}/{total_chunks}
 Event Date: {event_date_str}
-Context: {sanitized_context}{metadata_section}{narrator_section}{attachment_section}
+Context: {sanitized_context}{metadata_section}{narrator_section}{attachment_section}{before_section}
 
 Content:
-{sanitized_chunk}"""
+{sanitized_chunk}{after_section}{reminder_section}{reminders_section}"""
 
 
 def _build_request_body(batch_impl, config, prompt: str, user_message: str, response_schema: type) -> dict:
@@ -2018,6 +2252,11 @@ _ENVELOPE_CORRECTION = (
 )
 
 
+def _has_fact_envelope(reply: LLMCallResult) -> bool:
+    """Whether a raw extraction reply carries a facts list (an empty one counts)."""
+    return _coerce_fact_response(reply.content) is not None
+
+
 def _coerce_fact_response(response: Any) -> dict[str, Any] | None:
     """Accept the schema wrapper, or a recoverable top-level facts array.
 
@@ -2045,6 +2284,8 @@ async def _extract_facts_from_chunk(
     attachment_loader: "AttachmentLoader | None" = None,
     vlm_config: "AnyLLMProvider | None" = None,
     extraction_prompt: ExtractionPrompt | None = None,
+    context_before: str = "",
+    context_after: str = "",
 ) -> tuple[list[dict[str, str]], TokenUsage]:
     """
     Extract facts from a single chunk (internal helper for parallel processing).
@@ -2070,6 +2311,8 @@ async def _extract_facts_from_chunk(
         metadata=metadata,
         agent_name=agent_name,
         extraction_prompt=extraction_prompt,
+        context_before=context_before,
+        context_after=context_after,
     )
     prompt = parts.system_prompt
     response_schema = parts.response_schema
@@ -2123,6 +2366,7 @@ async def _extract_facts_from_chunk(
     # using the wrong key names (#5280). None on the first attempt, so the happy
     # path pays nothing.
     repair_hint: str | None = None
+    refused_reply: Any = None
     expected_fact_keys = _expected_fact_keys(response_schema)
     for attempt in range(outer_attempts):
         try:
@@ -2140,9 +2384,9 @@ async def _extract_facts_from_chunk(
                 {"role": "user", "content": user_content},
             ]
             if repair_hint is not None:
-                # A separate turn rather than an edit to user_content, which may be a
+                # Separate turns rather than an edit to user_content, which may be a
                 # multi-part attachment payload.
-                messages.append({"role": "user", "content": repair_hint})
+                messages = reask_messages(messages, refused_reply, repair_hint)
 
             call_kwargs: dict[str, Any] = dict(
                 messages=messages,
@@ -2155,6 +2399,10 @@ async def _extract_facts_from_chunk(
                 max_backoff=max_backoff,
                 skip_validation=True,  # Get raw JSON, we'll validate leniently
                 prompt_cache=prompt_cache,
+                # On a fallback chain, a reply with no facts envelope moves the chunk to
+                # the next member instead of failing it. Gemma 4 on vLLM, decoding retain
+                # unconstrained, sometimes answered with the JSON schema it was shown.
+                accept_reply=_has_fact_envelope,
             )
 
             extraction_call = await llm_config.call(**call_kwargs)
@@ -2181,6 +2429,7 @@ async def _extract_facts_from_chunk(
                     # Without this the retry resends the identical prompt to a model
                     # that just ignored the envelope, and it tends to do so again.
                     repair_hint = _ENVELOPE_CORRECTION
+                    refused_reply = extraction_response_json
                     continue
                 else:
                     # The schema is {"facts": [...]}. Raise instead of returning [] so
@@ -2219,9 +2468,10 @@ async def _extract_facts_from_chunk(
                         return value
                     return None
 
-                # NEW FORMAT: what, when, who, why (all required)
+                # NEW FORMAT: what, when, where, who, why (all required)
                 what = get_value("what")
                 when = get_value("when")
+                where = get_value("where")
                 who = get_value("who")
                 why = get_value("why")
 
@@ -2264,7 +2514,7 @@ async def _extract_facts_from_chunk(
                 if fact_kind not in ["conversation", "event", "other"]:
                     fact_kind = "conversation"
 
-                # Build combined fact text from the 4 dimensions: what | when | who | why
+                # Build combined fact text from the 5 dimensions: what | when | where | who | why
                 # In verbatim mode, leave combined_text empty — _collapse_to_verbatim backfills it
                 # A kwargs BAG for `Fact(**fact_data)` below: its inferred value type is the union of
                 # everything put in it, so the unpack is checked against that union for every field.
@@ -2277,6 +2527,9 @@ async def _extract_facts_from_chunk(
 
                     if when:
                         combined_parts.append(f"When: {when}")
+
+                    if where:
+                        combined_parts.append(f"Where: {where}")
 
                     if who:
                         combined_parts.append(f"Involving: {who}")
@@ -2423,6 +2676,7 @@ async def _extract_facts_from_chunk(
                 # whose output shape is stable re-sends the same keys every attempt and
                 # the loop cannot converge — four identical discards, then a 500 (#5280).
                 repair_hint = _shape_repair_message(drifted_keys, expected_fact_keys)
+                refused_reply = extraction_response_json
                 if repair_hint is not None:
                     logger.warning(f"Re-asking with the required fact keys; model used: {sorted(drifted_keys)}")
                 continue
@@ -2535,6 +2789,8 @@ async def _extract_facts_with_auto_split(
     attachment_loader: "AttachmentLoader | None" = None,
     vlm_config: "AnyLLMProvider | None" = None,
     extraction_prompt: ExtractionPrompt | None = None,
+    context_before: str = "",
+    context_after: str = "",
 ) -> tuple[list[dict[str, str]], TokenUsage]:
     """
     Extract facts from a chunk with automatic splitting if output exceeds token limits.
@@ -2581,6 +2837,8 @@ async def _extract_facts_with_auto_split(
             attachment_loader=attachment_loader,
             vlm_config=vlm_config,
             extraction_prompt=extraction_prompt,
+            context_before=context_before,
+            context_after=context_after,
         )
     except OutputTooLongError:
         # Output exceeded token limits - split the chunk and retry. Conversation
@@ -2592,11 +2850,14 @@ async def _extract_facts_with_auto_split(
 
         split_chunks = _split_chunk_for_output_retry(chunk)
         if split_chunks is None:
-            logger.warning(
-                f"Cannot make progress splitting chunk {chunk_index + 1}/{total_chunks} "
-                f"({len(chunk)} chars); dropping this sub-chunk."
+            # Raise rather than return []: an empty result commits the document with
+            # no facts and reports success, losing the content silently (#6129, same
+            # rule as #1833). The floor still stops the recursion (#3172).
+            raise RuntimeError(
+                f"Fact extraction failed: the LLM reply for chunk {chunk_index + 1}/{total_chunks} "
+                f"({len(chunk)} chars) exceeded the output token limit and the chunk is too small "
+                f"to split further. The model may be producing a runaway reply."
             )
-            return [], TokenUsage()
 
         first_half, second_half = split_chunks
 
@@ -2619,6 +2880,8 @@ async def _extract_facts_with_auto_split(
                 attachment_loader=attachment_loader,
                 vlm_config=vlm_config,
                 extraction_prompt=extraction_prompt,
+                context_before=context_before,
+                context_after=context_after,
             ),
             _extract_facts_with_auto_split(
                 chunk=second_half,
@@ -2633,6 +2896,8 @@ async def _extract_facts_with_auto_split(
                 attachment_loader=attachment_loader,
                 vlm_config=vlm_config,
                 extraction_prompt=extraction_prompt,
+                context_before=context_before,
+                context_after=context_after,
             ),
         ]
 
@@ -2661,6 +2926,8 @@ async def extract_facts_from_text(
     attachment_loader: "AttachmentLoader | None" = None,
     vlm_config: "AnyLLMProvider | None" = None,
     extraction_prompt: ExtractionPrompt | None = None,
+    context_before: str = "",
+    context_after: str = "",
 ) -> tuple[list[Fact], list[tuple[str, int]], TokenUsage]:
     """
     Extract semantic facts from conversational or narrative text using LLM.
@@ -2669,7 +2936,8 @@ async def extract_facts_from_text(
     to avoid hitting output token limits. Processes ALL chunks in PARALLEL for speed.
 
     If a chunk produces output that exceeds token limits (OutputTooLongError), it is
-    automatically split in half and retried recursively until successful.
+    automatically split in half and retried recursively. A piece too small to split
+    that still overflows fails the retain rather than being dropped (#6129).
 
     Args:
         text: Input text (conversation, article, etc.)
@@ -2726,6 +2994,10 @@ async def extract_facts_from_text(
             f"chunk_size={config.retain_chunk_size:,}) - starting parallel LLM extraction"
         )
 
+    # A chunk's neighbours are the text's own chunks; at the ends, what the caller says
+    # surrounds this text (the streaming path hands each chunk in alone, with its neighbours).
+    neighbours = _chunk_neighbours(config.retain_chunk_context_tokens, chunks, context_before, context_after)
+
     # Transient LLM failures (timeouts, rate limits) are already retried inside
     # the provider's inner loop.  Content-quality retries (malformed facts) are
     # handled by the middle loop in _extract_facts_from_chunk.  Adding a third
@@ -2745,6 +3017,8 @@ async def extract_facts_from_text(
             attachment_loader=attachment_loader,
             vlm_config=vlm_config,
             extraction_prompt=extraction_prompt,
+            context_before=neighbours[i].before,
+            context_after=neighbours[i].after,
         )
         for i, chunk in enumerate(chunks)
     ]
@@ -2993,6 +3267,9 @@ async def extract_facts_from_contents_batch_api(
             max_attachments_per_chunk=config.retain_max_attachments_per_chunk,
         )
 
+        neighbours = _chunk_neighbours(
+            config.retain_chunk_context_tokens, chunks, item.context_before, item.context_after
+        )
         for chunk_index_in_content, chunk in enumerate(chunks):
             all_chunks_info.append((chunk, content_index, chunk_index_in_content, item.event_date, item.context))
 
@@ -3008,6 +3285,10 @@ async def extract_facts_from_contents_batch_api(
                 item.context,
                 item.metadata or None,
                 mission_preamble=_retain_mission_preamble(config),
+                output_language=config.llm_output_language,
+                custom_instructions=_uses_custom_instructions(config),
+                context_before=neighbours[chunk_index_in_content].before,
+                context_after=neighbours[chunk_index_in_content].after,
             )
 
             # Build request body using helper function
@@ -3019,9 +3300,7 @@ async def extract_facts_from_contents_batch_api(
                 extraction_prompt.response_schema,
             )
 
-            batch_requests.append(
-                {"custom_id": custom_id, "method": "POST", "url": "/v1/chat/completions", "body": request_body}
-            )
+            batch_requests.append(BatchRequest(custom_id=custom_id, body=request_body))
 
     if not batch_requests and not batch_id:  # No requests and not resuming
         return ExtractionResult([], [], TokenUsage())
@@ -3030,8 +3309,8 @@ async def extract_facts_from_contents_batch_api(
     if not batch_id:
         logger.info(f"Submitting batch with {len(batch_requests)} chunk requests")
 
-        batch_metadata = await batch_impl.submit_batch(batch_requests)
-        batch_id = batch_metadata["batch_id"]
+        submission = await batch_impl.submit_batch(batch_requests)
+        batch_id = submission.batch_id
 
         logger.info(f"Batch submitted: {batch_id}, polling every {config.retain_batch_poll_interval_seconds}s")
 
@@ -3073,20 +3352,19 @@ async def extract_facts_from_contents_batch_api(
     start_time = time.perf_counter()
     while True:
         status_info = await batch_impl.get_batch_status(batch_id)
-        status = status_info["status"]
+        status = status_info.status
 
         elapsed = time.perf_counter() - start_time
         logger.info(
             f"Batch {batch_id}: status={status}, "
-            f"completed={status_info['request_counts']['completed']}/{status_info['request_counts']['total']}, "
+            f"completed={status_info.request_counts.completed}/{status_info.request_counts.total}, "
             f"elapsed={elapsed:.0f}s"
         )
 
         if status == "completed":
             break
-        elif status in ("failed", "expired", "cancelled"):
-            error_msg = status_info.get("errors", "Unknown error")
-            raise RuntimeError(f"Batch {batch_id} failed with status {status}: {error_msg}")
+        elif status in BATCH_TERMINAL_FAILURE_STATUSES:
+            raise RuntimeError(f"Batch {batch_id} failed with status {status}: {status_info.error or 'Unknown error'}")
 
         # Wait before polling again
         await asyncio.sleep(config.retain_batch_poll_interval_seconds)
@@ -3099,22 +3377,43 @@ async def extract_facts_from_contents_batch_api(
     # them here so the batch path gets the same guarantee as the sync one (#3729).
     batch_results = sanitize_value(await batch_impl.retrieve_batch_results(batch_id))
 
-    # Map results by custom_id
-    results_by_id = {result["custom_id"]: result for result in batch_results}
-
     # Step 5: Parse results into facts (same as sync mode)
     all_facts_from_llm = []
     chunks_metadata = []
     total_usage = TokenUsage()
     extraction_errors = RetainExtractionErrors()
 
+    # Each request must come back exactly once (#6439). A repeated custom_id is
+    # ambiguous — keeping the first or the last would let result order decide which
+    # facts are stored — so the chunk fails; an id nobody sent is reported, not dropped.
+    results_for_id: dict[str, list[BatchResult]] = {}
+    for result in batch_results:
+        results_for_id.setdefault(result.custom_id, []).append(result)
+    requested_ids = {request.custom_id for request in batch_requests}
+    for custom_id, results in results_for_id.items():
+        if custom_id not in requested_ids:
+            message = f"{custom_id}: provider returned a result for a request that was never sent"
+            logger.warning(message)
+            extraction_errors.add(message)
+
     for chunk_idx, (chunk_content, content_index, chunk_index_in_content, event_date, context) in enumerate(
         all_chunks_info
     ):
         custom_id = f"chunk_{chunk_idx}"
-        result = results_by_id.get(custom_id)
+        results = results_for_id.get(custom_id, [])
 
-        if not result:
+        if len(results) > 1:
+            message = f"{custom_id}: provider returned {len(results)} results for this request"
+            logger.error(message)
+            extraction_errors.add(message)
+            chunks_metadata.append(
+                ChunkMetadata(
+                    chunk_text=chunk_content, fact_count=0, content_index=content_index, chunk_index=chunk_idx
+                )
+            )
+            continue
+
+        if not results:
             message = f"{custom_id}: missing batch result"
             logger.warning(message)
             extraction_errors.add(message)
@@ -3125,9 +3424,11 @@ async def extract_facts_from_contents_batch_api(
             )
             continue
 
+        result = results[0]
+
         # Check for errors
-        if result.get("error"):
-            message = f"{custom_id}: {result['error']}"
+        if result.error:
+            message = f"{custom_id}: {result.error}"
             logger.error(f"Error in {message}")
             extraction_errors.add(message)
             chunks_metadata.append(
@@ -3138,11 +3439,8 @@ async def extract_facts_from_contents_batch_api(
             continue
 
         # Extract response
-        response_body = result.get("response", {}).get("body", {})
-        choices = response_body.get("choices", [])
-
-        if not choices:
-            message = f"{custom_id}: no choices in response"
+        if result.content is None:
+            message = f"{custom_id}: no content in response"
             logger.warning(message)
             extraction_errors.add(message)
             chunks_metadata.append(
@@ -3152,15 +3450,11 @@ async def extract_facts_from_contents_batch_api(
             )
             continue
 
-        # Parse JSON content
-        message = choices[0].get("message", {})
-        content_str = message.get("content", "{}")
-
         try:
             # #2701: use the lenient parser (strips markdown fences, scrubs
             # embedded control chars) so recoverable batch responses — e.g.
             # transient Gemini quirks — aren't dropped along with all their facts.
-            extraction_response_json = parse_llm_json(content_str)
+            extraction_response_json = parse_llm_json(result.content)
         except json.JSONDecodeError as e:
             message = f"{custom_id}: failed to parse JSON: {e}"
             logger.error(message)
@@ -3224,6 +3518,7 @@ async def extract_facts_from_contents_batch_api(
                 continue
 
             when = get_value("when")
+            where = get_value("where")
             who = get_value("who")
             why = get_value("why")
 
@@ -3243,6 +3538,8 @@ async def extract_facts_from_contents_batch_api(
             combined_parts = [what]
             if when:
                 combined_parts.append(f"When: {when}")
+            if where:
+                combined_parts.append(f"Where: {where}")
             if who:
                 combined_parts.append(f"Involving: {who}")
             if why:
@@ -3380,17 +3677,7 @@ async def extract_facts_from_contents_batch_api(
             )
         )
 
-        # Track token usage
-        usage_data = response_body.get("usage", {})
-        if usage_data:
-            # Same OpenAI usage block a live call returns, so it is read the same
-            # way: cached prompt tokens and reasoning tokens included.
-            # Imported here: that module loads the openai SDK, which a process
-            # must not pay for at startup unless it actually reads batch results.
-            from ..providers.openai_compatible_llm import visible_token_usage
-
-            usage_obj = json.loads(json.dumps(usage_data), object_hook=lambda d: SimpleNamespace(**d))
-            total_usage = total_usage + visible_token_usage(SimpleNamespace(usage=usage_obj))
+        total_usage = total_usage + result.usage
 
     # Step 6: Convert to ExtractedFact objects with proper chunk mapping
     # Group facts by chunk
@@ -3408,6 +3695,7 @@ async def extract_facts_from_contents_batch_api(
 
     for chunk_meta, chunk_facts in facts_by_chunk:
         content = contents[chunk_meta.content_index]
+        content_tz = _content_timezone(content, config)
         extraction_group_start_idx = global_fact_idx
 
         for fact_from_llm in chunk_facts:
@@ -3415,8 +3703,12 @@ async def extract_facts_from_contents_batch_api(
                 fact_text=fact_from_llm.fact,
                 fact_type=fact_from_llm.fact_type,
                 entities=list(fact_from_llm.entities or []),
-                occurred_start=_parse_datetime(fact_from_llm.occurred_start) if fact_from_llm.occurred_start else None,
-                occurred_end=_parse_datetime(fact_from_llm.occurred_end) if fact_from_llm.occurred_end else None,
+                occurred_start=_parse_datetime(fact_from_llm.occurred_start, content_tz)
+                if fact_from_llm.occurred_start
+                else None,
+                occurred_end=_parse_datetime(fact_from_llm.occurred_end, content_tz)
+                if fact_from_llm.occurred_end
+                else None,
                 causal_relations=_convert_causal_relations(
                     fact_from_llm.causal_relations or [], extraction_group_start_idx, len(chunk_facts)
                 ),
@@ -3569,6 +3861,8 @@ async def extract_facts_from_contents(
             attachment_loader=attachment_loader,
             vlm_config=vlm_config,
             extraction_prompt=extraction_prompt,
+            context_before=item.context_before,
+            context_after=item.context_after,
         )
         fact_extraction_tasks.append(task)
 
@@ -3602,6 +3896,7 @@ async def extract_facts_from_contents(
     for content_index, (content, (facts_from_llm, chunks_from_llm, content_usage)) in enumerate(valid_results):
         total_usage = total_usage + content_usage
         chunk_start_idx = global_chunk_idx
+        content_tz = _content_timezone(content, config)
 
         # Convert chunk tuples to ChunkMetadata objects
         for chunk_index_in_content, (chunk_text, chunk_fact_count) in enumerate(chunks_from_llm):
@@ -3629,10 +3924,12 @@ async def extract_facts_from_contents(
                     fact_type=fact_from_llm.fact_type,
                     entities=list(fact_from_llm.entities or []),
                     # occurred_start/end: from LLM only, leave None if not provided
-                    occurred_start=_parse_datetime(fact_from_llm.occurred_start)
+                    occurred_start=_parse_datetime(fact_from_llm.occurred_start, content_tz)
                     if fact_from_llm.occurred_start
                     else None,
-                    occurred_end=_parse_datetime(fact_from_llm.occurred_end) if fact_from_llm.occurred_end else None,
+                    occurred_end=_parse_datetime(fact_from_llm.occurred_end, content_tz)
+                    if fact_from_llm.occurred_end
+                    else None,
                     causal_relations=_convert_causal_relations(
                         fact_from_llm.causal_relations or [], extraction_group_start_idx, len(chunk_facts)
                     ),
@@ -3700,11 +3997,14 @@ def _collapse_to_verbatim(facts: list[ExtractedFactType], chunks: list[ChunkMeta
     return result
 
 
-def _parse_datetime(date_str: str):
-    """Parse an ISO datetime string from the LLM; None when unparseable or a placeholder.
+def _parse_datetime(date_str: str, default_tz: tzinfo) -> datetime | None:
+    """Parse an ISO datetime from the LLM; None when unparseable or a placeholder.
 
     A model sometimes writes an open-ended range as year 1 or 9999 ("since forever", "still
     ongoing"); that is an unknown bound, not a date (see ``stored_dates``).
+
+    One with no UTC offset is read in ``default_tz``: the LLM copies clock times from the
+    content as written, so they are local to the content's Event Date, not UTC (issue #6208).
     """
     from dateutil import parser as date_parser
 
@@ -3712,7 +4012,20 @@ def _parse_datetime(date_str: str):
         parsed = date_parser.isoparse(date_str)
     except Exception:
         return None
-    return None if is_placeholder_date(parsed) else parsed
+    if is_placeholder_date(parsed):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=default_tz)
+
+
+def _content_timezone(content: RetainContent, config: Any) -> tzinfo:
+    """The zone the LLM's offset-less times for ``content`` are read in.
+
+    The content's own Event Date offset when it has one, else the bank's default zone.
+    """
+    event_date = content.event_date
+    if isinstance(event_date, datetime) and event_date.tzinfo is not None:
+        return event_date.tzinfo
+    return bank_timezone(config)
 
 
 def _convert_causal_relations(

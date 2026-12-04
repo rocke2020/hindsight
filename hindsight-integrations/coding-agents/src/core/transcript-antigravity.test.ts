@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { readAntigravityTranscript } from "./transcript-antigravity";
+import { readAntigravityPromptTurn, readAntigravityTranscript } from "./transcript-antigravity";
 
 let root: string;
 let file: string;
@@ -66,5 +66,35 @@ describe("readAntigravityTranscript", () => {
     );
     expect(readAntigravityTranscript(file)).toEqual([{ role: "user", content: "What changed?" }]);
     expect(readAntigravityTranscript(join(root, "missing.jsonl"))).toEqual([]);
+  });
+});
+
+const rec = (type: string, content = "") => JSON.stringify({ type, content });
+const ask = (text: string) => rec("USER_INPUT", `<USER_REQUEST>\n${text}\n</USER_REQUEST>`);
+
+describe("readAntigravityPromptTurn", () => {
+  it("returns the newest unwrapped user message and its line, even with tool records after it", () => {
+    writeFileSync(
+      file,
+      [
+        ask("Audit the retry logic."),
+        rec("CHECKPOINT"),
+        rec("PLANNER_RESPONSE"),
+        rec("GENERIC", "x"),
+      ].join("\n")
+    );
+    expect(readAntigravityPromptTurn(file)).toEqual({ prompt: "Audit the retry logic.", line: 0 });
+
+    writeFileSync(
+      file,
+      [ask("first"), rec("GENERIC", "x"), ask("second"), rec("GENERIC", "y")].join("\n")
+    );
+    expect(readAntigravityPromptTurn(file)).toEqual({ prompt: "second", line: 2 });
+  });
+
+  it("returns undefined without a user message", () => {
+    writeFileSync(file, rec("SYSTEM_MESSAGE", "Task finished"));
+    expect(readAntigravityPromptTurn(file)).toBeUndefined();
+    expect(readAntigravityPromptTurn(undefined)).toBeUndefined();
   });
 });

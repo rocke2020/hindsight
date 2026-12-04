@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { useTranslations, useLocale } from "next-intl";
 import { toast } from "sonner";
-import { client, DocumentTimeField, LLMRequestEntry } from "@/lib/api";
+import { client, DocumentTimeField } from "@/lib/api";
 import {
   DateRangePreset,
   resolveCustomRange,
@@ -12,7 +12,7 @@ import {
 import { useBank } from "@/lib/bank-context";
 import { useFeatures } from "@/lib/features-context";
 import { DataView } from "./data-view";
-import { TraceDialog } from "./llm-requests-view";
+import { TraceRuns } from "./llm-requests-view";
 import { DocumentHistory } from "./document-history";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -92,6 +92,7 @@ import { InlineAttachmentText, countMatches } from "@/components/ui/inline-attac
 import { documentHarness, resolveHarnessLogo } from "@/lib/harness-logo";
 import { pendingUploadsFromOperations, type PendingUpload } from "@/lib/pending-uploads";
 import { editedRetainItem } from "@/lib/edited-retain-item";
+import { tagChange } from "@/lib/tag-change";
 
 const ITEMS_PER_PAGE = 50;
 
@@ -270,7 +271,7 @@ function SectionLabel({ children }: { children: React.ReactNode }) {
   );
 }
 
-function InfoCard({
+export function InfoCard({
   title,
   icon,
   children,
@@ -290,104 +291,25 @@ function InfoCard({
   );
 }
 
-interface RetainRun {
-  traceId: string;
-  entry: LLMRequestEntry;
-  calls: number;
-  tokens: number;
-  status: string;
-  start: string | null;
-}
-
 // Lists the retain traces that processed this document (one per retain/
 // re-retain run) and opens the trace dialog. Renders nothing when tracing was
 // off at retain time (no rows) — so it's invisible unless there's data.
 function DocumentRetainTraces({ bankId, documentId }: { bankId: string; documentId: string }) {
   const t = useTranslations("documentsView");
-  const [runs, setRuns] = useState<RetainRun[]>([]);
-  const [loaded, setLoaded] = useState(false);
-  const [dialogEntry, setDialogEntry] = useState<LLMRequestEntry | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const data = await client.listLLMRequests(bankId, {
-          document_id: documentId,
-          group: true,
-          limit: 50,
-        });
-        if (cancelled) return;
-        const byTrace = new Map<string, LLMRequestEntry[]>();
-        for (const it of data.items || []) {
-          const key = it.trace_id || it.id;
-          if (!byTrace.has(key)) byTrace.set(key, []);
-          byTrace.get(key)!.push(it);
-        }
-        const list: RetainRun[] = [...byTrace.entries()].map(([traceId, rows]) => ({
-          traceId,
-          entry: rows[0],
-          calls: rows.length,
-          tokens: rows.reduce((s, r) => s + (r.total_tokens ?? 0), 0),
-          status: rows.some((r) => r.status === "error") ? "error" : "success",
-          start:
-            rows
-              .map((r) => r.started_at)
-              .filter(Boolean)
-              .sort()[0] ?? null,
-        }));
-        list.sort((a, b) => (b.start || "").localeCompare(a.start || ""));
-        setRuns(list);
-      } catch {
-        // Tracing may be disabled or the endpoint unavailable — stay hidden.
-      } finally {
-        if (!cancelled) setLoaded(true);
-      }
-    };
-    load();
-    return () => {
-      cancelled = true;
-    };
-  }, [bankId, documentId]);
-
-  if (!loaded || runs.length === 0) return null;
-
   return (
-    <InfoCard title={t("retainTracesTitle")} icon={<Activity className="w-3.5 h-3.5" />}>
-      <div className="space-y-1">
-        {runs.map((run) => (
-          <button
-            key={run.traceId}
-            type="button"
-            onClick={() => setDialogEntry(run.entry)}
-            className="w-full flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-sm text-left hover:bg-muted/50"
-          >
-            <span className="inline-flex items-center gap-2 min-w-0">
-              <span
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${run.status === "error" ? "bg-red-500" : "bg-green-500"}`}
-              />
-              <span className="font-mono text-xs">{run.entry.operation || "retain"}</span>
-              <span className="text-muted-foreground text-xs truncate">
-                {run.start ? new Date(run.start).toLocaleString() : ""}
-              </span>
-            </span>
-            <span className="text-muted-foreground text-xs font-mono shrink-0">
-              {t("retainTracesSummary", { calls: run.calls, tokens: run.tokens.toLocaleString() })}
-            </span>
-          </button>
-        ))}
-      </div>
-      <TraceDialog
-        bankId={bankId}
-        entry={dialogEntry}
-        open={!!dialogEntry}
-        onOpenChange={(o) => !o && setDialogEntry(null)}
-      />
-    </InfoCard>
+    <TraceRuns
+      bankId={bankId}
+      filter={{ document_id: documentId }}
+      wrap={(list) => (
+        <InfoCard title={t("retainTracesTitle")} icon={<Activity className="w-3.5 h-3.5" />}>
+          {list}
+        </InfoCard>
+      )}
+    />
   );
 }
 
-function MetadataRow({ label, value }: { label: string; value: React.ReactNode }) {
+export function MetadataRow({ label, value }: { label: string; value: React.ReactNode }) {
   return (
     <div>
       <SectionLabel>{label}</SectionLabel>
@@ -754,7 +676,7 @@ export function DocumentsView() {
   const [importing, setImporting] = useState(false);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [exportIncludeObservations, setExportIncludeObservations] = useState(false);
-  const [exportIncludeKnowledgeBase, setExportIncludeKnowledgeBase] = useState(false);
+  const [exportIncludePages, setExportIncludePages] = useState(false);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
   const [importOnConflict, setImportOnConflict] = useState<"skip" | "replace" | "new-id">("skip");
@@ -1175,11 +1097,19 @@ export function DocumentsView() {
 
     setSavingTags(true);
     try {
-      await client.updateDocument(selectedDocument.id, currentBank, { tags: newTags });
-      setSelectedDocument({ ...selectedDocument, tags: newTags });
+      const change = tagChange(selectedDocument.tags ?? [], newTags);
+      if (change.add_tags.length || change.remove_tags.length) {
+        await client.updateDocument(selectedDocument.id, currentBank, change);
+      }
+      // Read the result back: a tag added elsewhere meanwhile is kept, so it may differ from
+      // newTags. The save already succeeded, so a failed read-back falls back to newTags.
+      const doc: any = await client
+        .getDocument(selectedDocument.id, currentBank)
+        .catch(() => ({ ...selectedDocument, tags: newTags }));
+      setSelectedDocument(doc);
       // Update tags in the documents list too
       setDocuments((prev) =>
-        prev.map((d) => (d.id === selectedDocument.id ? { ...d, tags: newTags } : d))
+        prev.map((d) => (d.id === selectedDocument.id ? { ...d, tags: doc.tags } : d))
       );
       setEditingTags(false);
       setTagInput("");
@@ -1266,7 +1196,7 @@ export function DocumentsView() {
   const exportDocuments = async (
     documentIds?: string[],
     includeObservations = false,
-    includeKnowledgeBase = false
+    includePages = false
   ) => {
     if (!currentBank || exporting) return;
     setExporting(true);
@@ -1275,7 +1205,7 @@ export function DocumentsView() {
         currentBank,
         documentIds,
         includeObservations,
-        includeKnowledgeBase
+        includePages
       );
       const suffix = documentIds && documentIds.length === 1 ? `-${documentIds[0]}` : "-documents";
       triggerDownload(blob, `${currentBank}${suffix}.zip`);
@@ -1401,15 +1331,13 @@ export function DocumentsView() {
           </div>
           <div className="flex items-start gap-2 py-2">
             <Checkbox
-              id="export-include-knowledge-base"
-              checked={exportIncludeKnowledgeBase}
-              onCheckedChange={(v) => setExportIncludeKnowledgeBase(v === true)}
+              id="export-include-pages"
+              checked={exportIncludePages}
+              onCheckedChange={(v) => setExportIncludePages(v === true)}
             />
             <div className="grid gap-1 leading-none">
-              <Label htmlFor="export-include-knowledge-base">
-                {t("exportIncludeKnowledgeBaseLabel")}
-              </Label>
-              <p className="text-xs text-muted-foreground">{t("exportIncludeKnowledgeBaseHint")}</p>
+              <Label htmlFor="export-include-pages">{t("exportIncludePagesLabel")}</Label>
+              <p className="text-xs text-muted-foreground">{t("exportIncludePagesHint")}</p>
             </div>
           </div>
           <DialogFooter>
@@ -1424,7 +1352,7 @@ export function DocumentsView() {
             <Button
               size="sm"
               onClick={() =>
-                exportDocuments(undefined, exportIncludeObservations, exportIncludeKnowledgeBase)
+                exportDocuments(undefined, exportIncludeObservations, exportIncludePages)
               }
               disabled={exporting}
             >

@@ -138,8 +138,50 @@ Things to know:
 - **Lifecycle:** `on_startup()` runs when the memory engine initializes, before any model call; `on_shutdown()` when it closes, after the workers have stopped, so a buffer can be written out completely.
 - **It sees the same calls `llm_requests` tracing sees**, whether or not that table is written, and in the API and the worker alike. Load it in both.
 - **`input` and `output` are the call's content** (prompts and memories included). Treat what you store accordingly.
-- **Operation runs (optional):** override `record_operation(run)` to also receive an `OperationRun` when each retain, recall, reflect, consolidation or mental-model refresh ends, wherever it started (HTTP, MCP or a queued task). It carries the run's wall time, its success or error, the model calls it made (count, summed time and tokens), its calls into the memories store (count and summed time, measured at the store's interface), the engine's timed phases, and for a queued task its id and when it was queued. Every `ModelCall` made inside a run carries the run's id as `operation_id`, so the two join. A run opened inside another (a mental-model refresh's reflect pass) is its own run with `parent_id` set, and keeps only its own figures. Same rule as `record()`: buffer and return.
+- **Operation runs (optional):** override `record_operation(run)` to also receive an `OperationRun` when each retain, recall, reflect, consolidation or mental-model refresh ends, wherever it started (HTTP, MCP or a queued task). It carries the run's wall time, its success or error, the model calls it made (count, summed time and tokens), its calls into the memories store (count and summed time, measured at the store's interface), the engine's timed phases, and for a queued task its id and when it was queued. Every `ModelCall` made inside a run carries the run's id as `operation_id`, so the two join. A call made by a queued task also carries that task's background operation id as `metadata["operation_id"]`, the id the operations API and the request history use. A run opened inside another (a mental-model refresh's reflect pass) is its own run with `parent_id` set, and keeps only its own figures. Same rule as `record()`: buffer and return.
 - **`current_operation_id()`** (`hindsight_api.operation_runs`) returns the run in progress, for a memories store that wants to tag its own requests with it.
+
+---
+
+### Custom LLM provider
+
+Your own class as the LLM, for a backend no built-in provider speaks (or speaks almost right). Name it by import path wherever a provider goes:
+
+```bash
+HINDSIGHT_API_LLM_PROVIDER=mypackage.llm:MyLLM          # every operation
+HINDSIGHT_API_RETAIN_LLM_PROVIDER=mypackage.llm:MyLLM   # or just one
+```
+
+Any value with a `:` is read as `package.module:ClassName`; it works in the global and per-operation settings, in a failover chain, and as the provider an `LLMRequestExtension` picks (which is how to choose one per bank). The class must subclass `LLMInterface` (`hindsight_api.engine.llm_interface`) and is constructed with keyword arguments: `provider`, `api_key`, `base_url`, `model`, `reasoning_effort` and `timeout` (stored by `LLMInterface.__init__`), plus `extra_body` and `default_headers`. A path that does not import, or a class that is not an `LLMInterface`, stops the server at startup.
+
+Implement:
+
+- **`call(...) -> LLMCallResult`**: one completion. With a `response_format` (a Pydantic model), return the parsed model as `content`, unless `skip_validation` is set. Tool calls also go through `call`, as a response schema, so there is nothing else to implement for reflect.
+- **`verify_connection()`**: the startup check. Raise to refuse to start.
+- **`cleanup()`**: close your clients.
+- **Batch (optional)**: return `True` from `supports_batch_api()` and implement `submit_batch(requests: list[BatchRequest]) -> BatchSubmission`, `get_batch_status(batch_id) -> BatchStatus` and `retrieve_batch_results(batch_id) -> list[BatchResult]` (models in `hindsight_api.engine.response_models`). Each `BatchRequest.body` is an OpenAI chat-completions body. With `HINDSIGHT_API_RETAIN_BATCH_ENABLED=true`, retain then goes through your batch API.
+
+To change one detail of a built-in provider, subclass it instead, and pass the parent the provider name of the wire dialect it speaks (the configured `provider` is your class path, which the built-in classes do not accept):
+
+```python
+from typing import Any
+
+from hindsight_api.engine.providers.openai_compatible_llm import OpenAICompatibleLLM
+
+
+class MyBatchHost(OpenAICompatibleLLM):
+    def __init__(self, **kwargs: Any) -> None:
+        kwargs["provider"] = "openai"
+        super().__init__(**kwargs)
+```
+
+An OpenAI-compatible batch host that needs a `name` on batch creation and rejects `response_format` is such a subclass, overriding `verify_connection` and `submit_batch`.
+
+No API key is required for a custom provider; check for one in `verify_connection` if yours needs it. `tests/test_custom_llm_provider.py` in the repository holds a complete, tested example (`EchoProvider`). Install the package the same way as any extension (see [Deploying Custom Extensions](#deploying-custom-extensions)).
+
+:::caution
+`LLMInterface` is an internal interface made public. It may change between minor versions; pin your Hindsight version and check the changelog when upgrading.
+:::
 
 ---
 
@@ -346,6 +388,20 @@ chunked transfer encoding). Use it for cheap size-aware quota or cost guards;
 the full `validate_*` hooks still run after parsing and should enforce precise
 per-operation limits.
 
+#### Rejecting an operation
+
+`ValidationResult.reject(reason, status_code=403)` refuses the operation before
+it does any work. The caller gets `status_code` with `reason` as the error
+detail, so pick the code that tells the client what to do: `403` for a policy
+refusal, `402` or `429` for a quota. The refusal is counted on
+`hindsight.operation.total` with `success="rejected"`, not `"false"`, so a
+client that keeps calling after it has been refused does not show up as a rise
+in the operation's failure rate (see [Monitoring](./monitoring.md)).
+
+Only a rejection counts that way. If the validator itself raises (for example,
+its quota service is down), the operation fails with a `500` and is counted as
+`success="false"`.
+
 #### Memory curation hooks
 
 Curating a memory (`PATCH /v1/default/banks/{bank_id}/memories/{memory_id}`:
@@ -362,6 +418,97 @@ edit, invalidate, or revert) has its own pair of hooks, in addition to the
   again (0 for a plain invalidation or a reason-only update). An edit or revert
   re-embeds the memory and re-consolidates the bank, so this is the figure to
   meter if curation should cost the same as ingesting that text.
+
+#### Knowledge bank metering hooks
+
+Knowledge banks have their own post-operation hooks, so an extension can meter
+them the way `on_recall_complete` meters a recall. Each defaults to doing
+nothing, and each is best-effort: if the hook raises, the error is logged and
+the operation still succeeds.
+
+- `on_knowledge_bank_search_complete(result: KnowledgeBankSearchResult)` runs
+  after a search returns. `result.results_tokens` is what the returned passages
+  weigh (the trace's `tokens_used`, counted whether or not a trace was asked
+  for), and `result.result_count` is how many results came back.
+  `result.reranked` says whether a rerank request went to the knowledge
+  reranker, so reranker calls can be metered on their own. Before the search,
+  `validate_knowledge_bank_read` gets `ctx.rerank` for `SEARCH_KNOWLEDGE_BANK`:
+  whether the search is to be reranked (a reranker is set up and the request did
+  not send `"enable_reranking": false`). It is `None` for every other read. A
+  search that is to be reranked can still send no request, when there is
+  nothing to compare.
+- `on_knowledge_bank_ingest_complete(result: KnowledgeBankIngestResult)` runs in
+  the worker each time a batch of documents commits, with `result.passages`
+  committed. The worker has no request context, so the caller's
+  `tenant_id` / `api_key_id` (recorded when the ingest was queued) are on the
+  result instead.
+- `on_knowledge_bank_delete_complete(result: KnowledgeBankDeleteResult)` runs
+  after a document (with the documents split out of it) or a whole bank is
+  deleted, with `result.passages` removed.
+
+#### Checking a mental model's new document
+
+`validate_mental_model_candidate(ctx: MentalModelCandidateContext)` runs when a
+refresh (full or delta) has produced its new document, just before it replaces
+the stored one. `ctx.candidate_content` is the exact markdown that would be
+stored; `ctx.current_content`, `ctx.max_tokens`, `ctx.refresh_mode` and
+`ctx.candidate_structured` let you compare it with the page readers have now.
+Use it to hold a page to rules the model can't be trusted to follow, such as a
+hard length limit or "no repeated sections".
+
+- **Accept** and the document is stored as is.
+- **Reject** and the stored document, its structured view and its watermark all
+  stay as they were. The operation fails with outcome
+  `refresh_failed_candidate_rejected` and failure reason `candidate_rejected`,
+  the rejection reason is in the model's history, and automatic refreshes pause
+  until an explicit refresh succeeds.
+- By default a rejection is final: the worker does not run the refresh again,
+  because the same input tends to make the same kind of document.
+- To get another draft instead, return
+  `ValidationResult.reject(reason, retry=True)`. The refresh writes a new, full
+  document straight away, with `reason` added to the prompt so the model knows
+  what to fix, then calls the hook again. `ctx.attempt` says which draft this is
+  (0 for the first) and `ctx.previous_rejections` lists the reasons given so
+  far. After 3 redrafts a rejection is final, whatever `retry` says.
+
+If the hook raises, the document is not stored either. The dry run does not
+call this hook.
+
+#### Memory review hooks
+
+Two optional hooks let a validator see what is about to be written and drop it
+or change its tags. Each returns one `MemoryReview(keep=True, tags=None)` per
+item, in order, or `None` to keep everything as is. `tags=None` leaves the
+item's tags as they are; a list replaces them, and `tags=[]` stores the item
+with no tags at all — note an untagged memory matches the non-strict tag filters
+(`any`, `all`), so clearing can widen who sees it. Text can't be changed.
+
+- `filter_retain_facts(ctx: RetainFactsContext)` runs after a retain extracts
+  its memories and before they are embedded and stored. `ctx.facts` holds each
+  memory's `text`, `fact_type`, `tags` and `entities`, and `ctx.document_id`
+  names the document. A large document is extracted in batches, so one retain
+  can call the hook several times. When a document is retained again, the
+  memories of its unchanged chunks are kept without passing through the hook,
+  and they keep the tags the hook gave them. If the retain changes the
+  document's tags, those memories lose only the tags the document dropped and
+  gain the ones it added; a tags update on the document works the same way.
+  The extraction dry run calls no validator hook, so its preview still lists
+  the memories this hook would drop.
+- `filter_consolidation_actions(ctx: ConsolidationActionsContext)` runs after a
+  consolidation batch decides its observation writes and before they are
+  applied. Each `ReviewedConsolidationAction` is a `create` or an `update` (of
+  `observation_id`), with its `text`, `tags` and `source_memory_ids`. An update
+  adds its tags to the observation's current ones. `merge_into` is set when
+  the write will be folded into an existing near-duplicate. A fold keeps that
+  observation's tags, so new tags have no effect there, but dropping the action
+  still stops the fold. The source memories of a dropped action are still
+  marked consolidated.
+
+```python
+class DropPasswords(OperationValidatorExtension):
+    async def filter_retain_facts(self, ctx: RetainFactsContext):
+        return [MemoryReview(keep="password" not in f.text.lower()) for f in ctx.facts]
+```
 
 #### Transfer-archive import hooks
 
@@ -406,11 +553,11 @@ caller can narrow its view but never widen it:
 
 - **Filtered reads** — recall, reflect (and every tool it runs), the memory,
   document and mental-model lists, observation scopes, tag lists, the memory
-  graph, the timeseries, entities and the entity graph, and the knowledge-base
+  graph, the timeseries, entities and the entity graph, and the page
   tree, search and export — only see rows inside the scope. Entity counts are
   recounted over the visible memories.
 - **Reads and writes by id** — a memory, a document and its chunks, a mental
-  model or knowledge page — answer `404` when the item is outside the scope.
+  model or page — answer `404` when the item is outside the scope.
   A retain that names an existing document outside the scope is refused (`403`),
   since replacing or appending to it would touch someone else's text.
 - **Source text follows the document.** A memory can be visible through its own
@@ -418,7 +565,7 @@ caller can narrow its view but never widen it:
   note is not. Its chunk and document text are only returned when the
   *document's* tags pass the filter. This applies to every tag-filtered recall
   and reflect, with or without an extension.
-- **Mental models and knowledge pages** created or updated by a scoped caller
+- **Mental models and pages** created or updated by a scoped caller
   must carry tags inside the scope (`403` otherwise — the caller could not see
   what it made), and record the scope in their trigger (`scope_tag_groups`),
   which every refresh AND-s with the model's own filter, so they can never be
@@ -456,9 +603,9 @@ restricted writer cannot produce or change one. That covers:
 - **memories and documents**: editing, invalidating or clearing the observations
   of a memory; updating (including the new tags), reprocessing or deleting a
   document;
-- **mental models and knowledge pages**: creating one (its tags), updating,
+- **mental models and pages**: creating one (its tags), updating,
   refreshing, clearing or deleting one, and renaming, moving or deleting a
-  knowledge node (every page under it, and under the folder it moves into);
+  page node (every page under it, and under the folder it moves into);
 - **directives**: creating, updating or deleting one. An untagged directive
   steers everyone's reflect, so a restricted writer cannot create one.
 
@@ -618,7 +765,7 @@ Calls are recorded in the API and in every worker, from whichever event loop mad
 Extensions are not bundled in the image. Build one on top of Hindsight that installs your extension's dependencies and copies it in. Install into the image's virtualenv explicitly — it was created by `uv sync` and ships no `pip` of its own, so a bare `pip install` lands where the server can't see it:
 
 ```dockerfile
-FROM ghcr.io/vectorize-io/hindsight:latest
+FROM images.hindsight.ai/hindsight:latest
 
 RUN uv pip install --python /app/api/.venv/bin/python --no-cache \
       'PyJWT[crypto]>=2.12.0' 'httpx>=0.27.0'

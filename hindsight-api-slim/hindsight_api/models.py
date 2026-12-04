@@ -2,7 +2,8 @@
 SQLAlchemy models for the memory system.
 """
 
-from dataclasses import dataclass, field
+import copy
+from dataclasses import dataclass, field, fields
 from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import UUID as PyUUID
@@ -28,6 +29,13 @@ class RequestContext:
     internal: bool = False  # True for background/internal operations (skips extension auth)
     mcp_authenticated: bool = False  # True when MCP transport auth already validated (skips tenant re-auth)
     user_initiated: bool = False  # True for async operations that originated from a user request
+    # True when this operation runs as a sub-step of a larger operation the caller is already
+    # accounted for — e.g. a search a reflect issues against a linked bank on the caller's behalf.
+    # Unlike ``internal`` it does NOT skip extension auth: the operation is still authorized as the
+    # caller, because a validator must see who it acts for. It only marks the operation as not
+    # independently chargeable, so a metering or quota extension can avoid counting it a second time
+    # against the parent operation it belongs to.
+    sub_operation: bool = False
     # Number of times this task has been retried. Populated by the worker
     # from async_operations.retry_count before dispatching to a task handler;
     # 0 for sync/HTTP requests and for the first worker attempt. Useful for
@@ -63,6 +71,23 @@ class RequestContext:
     # object, which the transports build per request; `internal` and
     # `mcp_authenticated` contexts skip authentication entirely and never set it.
     authenticated_schema: str | None = None
+
+    def derive(self, **changes: object) -> "RequestContext":
+        """A copy of this context with ``changes`` applied to its fields.
+
+        Use this rather than ``dataclasses.replace``, which builds a new instance from the declared
+        fields only: anything a TenantExtension attached to the context while authenticating it (an
+        access scope, for instance) would be missing from the copy, and a validator that reads it
+        would see a caller it knows less about than the one who made the request. The copy shares
+        the field values it does not change, exactly as ``replace`` does.
+        """
+        unknown = set(changes) - {f.name for f in fields(self)}
+        if unknown:
+            raise TypeError(f"RequestContext has no field(s): {', '.join(sorted(unknown))}")
+        derived = copy.copy(self)
+        for name, value in changes.items():
+            setattr(derived, name, value)
+        return derived
 
     def raise_if_cancelled(self) -> None:
         """Abort the current operation if its cancellation token has fired.

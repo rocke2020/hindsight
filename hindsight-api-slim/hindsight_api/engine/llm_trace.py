@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, TypeVar
 
+from opentelemetry import trace as otel_trace
 from pydantic import BaseModel
 
 from ..schema_context import get_current_bank_id
@@ -65,6 +66,18 @@ def _llm_requests_persistable() -> bool:
     from .schema import _is_oracle
 
     return not _is_oracle()
+
+
+def llm_requests_locked_in_id_order(table: str, where: str) -> str:
+    """A ``target`` CTE that locks the ``llm_requests`` rows matching ``where``, by id.
+
+    Every statement that updates or deletes several of these rows takes their locks through
+    this. Left to the planner, a bank delete scans by ``(bank_id, started_at DESC)`` while the
+    memory-id patch scans one trace by ``started_at`` ascending, so the two lock the rows they
+    share in opposite orders and deadlock (#6191, #6006). Locking by id first gives every
+    writer the same order. Join the statement to ``target`` on ``id``.
+    """
+    return f"WITH target AS MATERIALIZED (SELECT id FROM {table} WHERE {where} ORDER BY id FOR UPDATE)"
 
 
 # ── bank/operation attribution (carried across the async call chain) ──────────
@@ -312,6 +325,72 @@ def current_call_metadata() -> dict[str, Any] | None:
     return _call_metadata_ctx.get()
 
 
+# The background operation (async_operations row) whose task is running. Kept apart
+# from the per-call metadata so a nested ``set_call_metadata`` does not drop it.
+_background_operation_ctx: ContextVar[str | None] = ContextVar("hindsight_background_operation_id", default=None)
+
+
+@contextmanager
+def background_operation(operation_id: str | None) -> Iterator[None]:
+    """Stamp every traced call made inside with ``metadata.operation_id``."""
+    token = _background_operation_ctx.set(operation_id)
+    try:
+        yield
+    finally:
+        _background_operation_ctx.reset(token)
+
+
+def traced_call_metadata(ctx: LLMTraceContext | None) -> dict[str, Any]:
+    """The metadata a traced call is recorded with, the same for every recorder.
+
+    The operation run's metadata, then the per-call metadata (e.g. ``document_id``), then the
+    background operation running the call, if any, then the active OpenTelemetry trace id.
+
+    ``otel_trace_id`` joins a call to the distributed trace it ran in (an incoming
+    ``traceparent``, or the one a queued task resumed). It is written for any valid
+    span context, sampled or not, so correlation does not depend on sampling. It is
+    kept apart from the row's ``trace_id``, which groups one operation run: several
+    runs can share one distributed trace.
+    """
+    metadata = dict(ctx.metadata) if ctx else {}
+    metadata.update(_call_metadata_ctx.get() or {})
+    operation_id = _background_operation_ctx.get()
+    if operation_id:
+        metadata["operation_id"] = operation_id
+    span_context = otel_trace.get_current_span().get_span_context()
+    if span_context.is_valid:
+        metadata["otel_trace_id"] = format(span_context.trace_id, "032x")
+    return metadata
+
+
+@dataclass(frozen=True)
+class SchemaToolTurn:
+    """The tool turn an in-flight ``call`` makes through a response schema.
+
+    ``LLMProvider.call_with_tools`` makes a turn as an ordinary ``call``, so the model-call
+    record built inside it sees only the JSON reply. Bound for that call, this lets the
+    record carry the turn's tool calls, as it did when providers made them natively.
+    """
+
+    tools: list[dict[str, Any]]
+    tool_choice: Any
+
+
+_schema_tool_turn_ctx: ContextVar[SchemaToolTurn | None] = ContextVar("hindsight_schema_tool_turn_ctx", default=None)
+
+
+def set_schema_tool_turn(turn: SchemaToolTurn | None) -> Token:
+    return _schema_tool_turn_ctx.set(turn)
+
+
+def reset_schema_tool_turn(token: Token) -> None:
+    _schema_tool_turn_ctx.reset(token)
+
+
+def current_schema_tool_turn() -> SchemaToolTurn | None:
+    return _schema_tool_turn_ctx.get()
+
+
 def current_trace_context() -> LLMTraceContext | None:
     """Return the active trace attribution, or None outside a traced context."""
     return _trace_ctx.get()
@@ -512,6 +591,10 @@ class LLMRequestListResponse(BaseModel):
     limit: int
     offset: int
     items: list[LLMRequestEntry]
+    # Days of LLM requests the server keeps before deleting them; None = kept
+    # forever. A list or stats window longer than this only covers the last
+    # retention_days, whatever period or start date was asked for.
+    retention_days: int | None = None
 
 
 class LLMRequestTokenSums(BaseModel):
@@ -527,6 +610,17 @@ class LLMRequestTokenSums(BaseModel):
     total: int
 
 
+class LLMRequestSeriesSums(BaseModel):
+    """Calls, tokens (total + reasoning), failed calls and time in calls of one model or operation within a time bucket."""
+
+    calls: int
+    tokens: int
+    # Optional so a current client can still parse a response from a server that
+    # predates them; this server always sends both.
+    errors: int | None = None
+    duration_ms: int | None = None
+
+
 class LLMRequestStatsBucket(BaseModel):
     """A single time bucket in LLM request stats."""
 
@@ -534,6 +628,12 @@ class LLMRequestStatsBucket(BaseModel):
     statuses: dict[str, int]
     total: int
     tokens: LLMRequestTokenSums
+    # Summed duration of the bucket's calls. Calls run concurrently, so this is
+    # time spent in calls and can exceed the bucket's wall-clock length.
+    # Optional for clients reading an older server; this server always sends it.
+    duration_ms: int | None = None
+    # Only with ``split_by``: per model or per operation, keyed by its name.
+    series: dict[str, LLMRequestSeriesSums] | None = None
 
 
 class LLMRequestStatsResponse(BaseModel):
@@ -544,6 +644,10 @@ class LLMRequestStatsResponse(BaseModel):
     trunc: str
     start: str
     buckets: list[LLMRequestStatsBucket]
+    # Days of LLM requests the server keeps before deleting them; None = kept
+    # forever. A list or stats window longer than this only covers the last
+    # retention_days, whatever period or start date was asked for.
+    retention_days: int | None = None
 
 
 # ── recorder / writer ─────────────────────────────────────────────────────────
@@ -573,6 +677,8 @@ _CALL_TYPE_SQL = {
 # the row from every kind, where the control plane counts it as an LLM call.
 _CALL_TYPE_SQL["llm"] = "NOT (" + " OR ".join(_CALL_TYPE_SQL.values()).replace("scope", "COALESCE(scope, '')") + ")"
 LLMCallType = Literal["llm", "embedding", "rerank", "decision"]
+# Column the stats can be split by, one chart line per value.
+LLMStatsSplit = Literal["model", "operation"]
 
 
 def genai_operation_name(scope: str | None) -> str:
@@ -740,11 +846,7 @@ class LLMTraceRecorder:
         ended_at = datetime.now(timezone.utc)
         started_at = ended_at - timedelta(seconds=max(0.0, duration))
 
-        # Operation-level metadata + any per-call metadata (e.g. document_id).
-        metadata = dict(ctx.metadata) if ctx else {}
-        call_metadata = current_call_metadata()
-        if call_metadata:
-            metadata.update(call_metadata)
+        metadata = traced_call_metadata(ctx)
 
         llm_info: dict[str, Any] = {}
         request_params = current_request_context()
@@ -980,7 +1082,8 @@ class LLMTraceRecorder:
             table = f"{schema}.llm_requests"
             async with acquire_with_retry(pool, max_retries=1) as conn:
                 await conn.execute(
-                    f"UPDATE {table} SET metadata = metadata || $3::jsonb WHERE bank_id = $1 AND trace_id = $2",
+                    f"{llm_requests_locked_in_id_order(table, 'bank_id = $1 AND trace_id = $2')} "
+                    f"UPDATE {table} t SET metadata = t.metadata || $3::jsonb FROM target WHERE t.id = target.id",
                     bank_id,
                     trace_id,
                     json.dumps(patch),

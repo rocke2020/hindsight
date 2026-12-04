@@ -12,9 +12,11 @@ interface Features {
   access_key_auth: boolean;
   document_export_api: boolean;
   document_import_api: boolean;
+  knowledge_banks: boolean;
   audit_log: boolean;
   llm_trace: boolean;
   store_document_text: boolean;
+  wrapped: boolean;
 }
 
 interface FeaturesContextType {
@@ -32,11 +34,13 @@ const defaultFeatures: Features = {
   access_key_auth: false,
   document_export_api: false,
   document_import_api: false,
+  knowledge_banks: false,
   audit_log: false,
   llm_trace: false,
   // Default to true so the "text not stored" warning only appears when the
   // server explicitly reports text storage is disabled (and not on fetch errors).
   store_document_text: true,
+  wrapped: false,
 };
 
 const FeaturesContext = createContext<FeaturesContextType | undefined>(undefined);

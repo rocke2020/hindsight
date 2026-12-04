@@ -11,7 +11,6 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
-from ...config import _get_raw_config
 from ..schema import fq_table
 from .bank_utils import create_bank_row_on_conn
 from .fact_extraction import _sanitize_text
@@ -198,7 +197,8 @@ async def handle_document_tracking(
     retain_params: dict | None = None,
     document_tags: list[str] | None = None,
     ops=None,
-    store_document_text: bool | None = None,
+    *,
+    store_document_text: bool,
     attachment_filenames: dict[str, str] | None = None,
 ) -> None:
     """
@@ -328,7 +328,8 @@ async def upsert_document_metadata(
     combined_content: str,
     retain_params: dict | None = None,
     document_tags: list[str] | None = None,
-    store_document_text: bool | None = None,
+    *,
+    store_document_text: bool,
     attachment_filenames: dict[str, str] | None = None,
 ) -> None:
     """
@@ -364,7 +365,8 @@ async def _upsert_document_row(
     retain_params: dict | None = None,
     document_tags: list[str] | None = None,
     preserved_created_at: datetime | None = None,
-    store_document_text: bool | None = None,
+    *,
+    store_document_text: bool,
     attachment_filenames: dict[str, str] | None = None,
 ) -> None:
     """Insert or update a document row.
@@ -377,13 +379,10 @@ async def _upsert_document_row(
     When ``store_document_text`` is disabled, the raw source text
     is dropped and ``original_text`` is stored as NULL. The ``content_hash`` is
     still computed from the real content so delta-retain dedup is unaffected.
-    ``store_document_text`` defaults to the server-level config when ``None``;
-    the retain path passes the per-bank resolved value.
+    ``store_document_text`` is the bank's resolved value and has no default: a
+    server-wide fallback here silently overrode a bank that turned it off (#6249).
     """
-    # Fallback to the raw global default (not get_config(), which guards
-    # bank-configurable fields); the retain path always passes the resolved value.
-    store_text = store_document_text if store_document_text is not None else _get_raw_config().store_document_text
-    original_text = combined_content if store_text else None
+    original_text = combined_content if store_document_text else None
     # A store that owns a dedicated document store keeps no SQL documents row: the body is written
     # to the store up front (orchestrator._store_document_bodies), so this writes nothing there.
     from ..memories import get_memories
@@ -485,6 +484,7 @@ async def update_memory_units_metadata_and_tags(
     *,
     observation_scopes: list | str | None = None,
     label_tag_keys: set[str] | None = None,
+    previous_document_tags: list[str] | None = None,
     ops=None,
 ) -> int:
     """Update document-level attributes on existing memory units.
@@ -493,21 +493,14 @@ async def update_memory_units_metadata_and_tags(
     current document tags, metadata and observation scoping so its optimized
     result matches a full replace.
 
-    ``tags`` is the DOCUMENT's tag set and replaces what a survivor carries of it
-    outright — the caller owns those, so a re-retain that drops one drops it here too.
-    But the column also holds *label tags*: the projection of the ``entity_labels``
-    groups flagged ``tag: true``, mirrored out of each unit's own entities at extraction
-    (``_inject_label_tags``). Those are derived per fact, not per document, and a unit
-    only acquires them by being extracted — so a survivor, which by definition was not
-    re-extracted, keeps the ones it has. ``label_tag_keys`` names the group keys that
-    projection claims; a ``key:value`` tag under one of them is carried forward rather
-    than overwritten (issue #4068).
-
-    Without that carry-forward the same document ended a delta retain holding units
-    labelled ``category:durable`` beside units that were not, differing only in whether
-    their chunk happened to change — and a tags filter returned an arbitrary slice of it.
-    Passing no ``label_tag_keys`` (or a bank with no such group) keeps the plain
-    overwrite, which is what a document with no label projection wants.
+    ``tags`` is the DOCUMENT's new tag set, ``previous_document_tags`` the one it had
+    before this retain. A survivor gets the difference: the tags the document dropped
+    leave it, the tags it gained join it, and the rest of what it carries stays — the
+    ``entity_labels`` projection (issues #4068, #6336) and the tags an extension's
+    ``filter_retain_facts`` gave it (issue #6452). Both are given per fact at extraction,
+    and a survivor is by definition not re-extracted, so overwriting them would lose them
+    for good. A re-retain that keeps the document's tags leaves every survivor's tags as
+    they are. See ``relabelled_unit_tags``.
 
     ``metadata`` arrives as the raw retain_params bag (the document row keeps
     the caller's input verbatim), so null-valued keys are dropped here — the
@@ -532,17 +525,10 @@ async def update_memory_units_metadata_and_tags(
         Number of memory units updated.
     """
     from ..memories import get_memories
-    from .entity_labels import split_label_tags
+    from .entity_labels import relabelled_unit_tags
 
     def _tags_for(existing: list[str] | None) -> list[str]:
-        """The document tags, plus the label projection this unit already carries."""
-        merged = list(tags or [])
-        seen = set(merged)
-        for t in split_label_tags(existing, label_tag_keys):
-            if t not in seen:
-                seen.add(t)
-                merged.append(t)
-        return merged
+        return relabelled_unit_tags(existing, tags, previous_document_tags, label_tag_keys)
 
     store = get_memories()
     # The survivors' tags, metadata and scoping, written by whichever store holds them. It
