@@ -301,3 +301,86 @@ async def test_knowledge_search_on_the_configured_backends(monkeypatch):
         async with pool.acquire() as conn:
             await conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
         await pool.close()
+
+
+@pytest.mark.skipif(not DSN, reason="KB_BACKEND_TEST_DSN not set")
+async def test_kb_native_language_jiebacfg_on_postgres(monkeypatch):
+    """Real pg_jieba: `jiebacfg` segments Chinese for both search_vector writes and keyword queries;
+    `simple` misses, and a backfilled row starts hitting without re-ingesting."""
+    assert DSN is not None
+    schema = f"kbzh_{uuid.uuid4().hex[:8]}"
+    pool = await asyncpg.create_pool(DSN, min_size=1, max_size=4)
+    token = _current_schema.set(schema)
+    try:
+        async with pool.acquire() as conn:
+            if not await conn.fetchval("SELECT 1 FROM pg_ts_config WHERE cfgname = 'jiebacfg'"):
+                pytest.skip("pg_jieba not installed: CREATE EXTENSION pg_jieba")
+        _use(monkeypatch, "native", "pgvector")
+        monkeypatch.setenv("HINDSIGHT_API_KB_NATIVE_LANGUAGE", "simple")
+        clear_config_cache()
+        run_migrations(DSN, schema=schema)
+        ensure_vector_extension(DSN, vector_extension="pgvector", schema=schema)
+        ensure_text_search_extension(DSN, text_search_extension="native", schema=schema, pg_search_tokenizer=None)
+
+        async def provider():
+            return pool
+
+        store = PostgresKnowledgeStore(provider)
+
+        async def make_bank(bank_id: str) -> None:
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    f"INSERT INTO {schema}.banks (bank_id, name, disposition, mission, internal_id, kind) "
+                    "VALUES ($1, $1, '{}'::jsonb, '', $2, 'knowledge')",
+                    bank_id,
+                    uuid.uuid4(),
+                )
+            await store.ensure_ready(DIM)
+            await store.bank_created(bank_id)
+            await _ingest(store, bank_id, "med", ["用户每天服用二甲双胍缓释片控制血糖"], axis=0)
+            await _ingest(store, bank_id, "other", ["季度销售会议在下周召开"], axis=1)
+
+        await make_bank("kb-zh-simple")
+        async with pool.acquire() as conn:
+            simple_vector = await conn.fetchval(
+                f"SELECT search_vector::text FROM {schema}.kb_passages WHERE bank_id = $1 AND document_id = 'med'",
+                "kb-zh-simple",
+            )
+        assert "'二甲'" not in simple_vector
+        assert await _keyword_hits(store, "kb-zh-simple", "二甲双胍缓释片") == set()
+
+        monkeypatch.setenv("HINDSIGHT_API_KB_NATIVE_LANGUAGE", "jiebacfg")
+        clear_config_cache()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                f"UPDATE {schema}.kb_passages SET search_vector = to_tsvector('jiebacfg', coalesce(text, '')) "
+                "WHERE bank_id = $1",
+                "kb-zh-simple",
+            )
+        assert await _keyword_hits(store, "kb-zh-simple", "二甲双胍缓释片") == {"med"}
+
+        await make_bank("kb-zh-jieba")
+        async with pool.acquire() as conn:
+            jieba_vector = await conn.fetchval(
+                f"SELECT search_vector::text FROM {schema}.kb_passages WHERE bank_id = $1 AND document_id = 'med'",
+                "kb-zh-jieba",
+            )
+        assert "'二甲'" in jieba_vector and "'缓释片'" in jieba_vector
+        trace = StoreSearchTrace()
+        await store.search(
+            "kb-zh-jieba",
+            _vector(7),
+            top_k=10,
+            filters=SearchFilters(),
+            query_text="二甲双胍缓释片",
+            trace=trace,
+        )
+        assert "二甲" in trace.keyword_terms and "缓释片" in trace.keyword_terms
+        assert {h.document_id for h in trace.arms.get("keyword", [])} == {"med"}
+    finally:
+        _current_schema.reset(token)
+        async with pool.acquire() as conn:
+            await conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await pool.close()
+        monkeypatch.undo()
+        clear_config_cache()

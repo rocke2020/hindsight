@@ -51,11 +51,11 @@ def _search_vector_sql(text_sql: str) -> str | None:
 def kb_search_vector_sql(config: HindsightConfig | StaticConfigProxy, text_sql: str) -> str | None:
     """What a passage's ``search_vector`` is written as on ``config``'s text-search backend, or None
     where nothing is written: pg_textsearch and pgroonga index ``text`` itself, and pg_search's column
-    is generated (``migrations._add_single_text_search_column``). Native stays the plain ``simple``
-    words it always was; vchord tokenizes as the memory tables do. ``hindsight-admin
-    repair-knowledge-bank`` fills a rebuilt column with it too."""
+    is generated (``migrations._add_single_text_search_column``). Native uses
+    ``config.kb_native_language`` (default ``simple``); vchord tokenizes as the memory tables do.
+    ``hindsight-admin repair-knowledge-bank`` fills a rebuilt column with it too."""
     if config.text_search_extension == "native":
-        return f"to_tsvector('simple', coalesce({text_sql}, ''))"
+        return f"to_tsvector('{config.kb_native_language}', coalesce({text_sql}, ''))"
     return pg_search_vector_expr(config, text_col=text_sql, context_col=None, signals_col=None, native_inline=False)
 
 
@@ -1131,6 +1131,7 @@ class PostgresKnowledgeStore(KnowledgeStore):
         backend_keywords = keywords and config.text_search_extension != "native"
         keywords = keywords and not backend_keywords
         if keywords:
+            language = config.kb_native_language
             # The words that take part in keyword search, each with its BM25 IDF in this bank:
             # ln(1 + (N - df + 0.5) / (df + 0.5)) over the bank's passages, so rare words (names, codes)
             # count and common ones barely. A word less than half as rare as the query's rarest one (IDF
@@ -1152,6 +1153,7 @@ class PostgresKnowledgeStore(KnowledgeStore):
                 bank_param="$2",
                 query_param=f"${len(params)}",
                 n_sql=f"SELECT coalesce(sum(passage_count), 0)::float8 FROM {docs} WHERE bank_id = $2",
+                language=language,
             )
 
         def nearest(table: str) -> str:
@@ -1226,8 +1228,8 @@ class PostgresKnowledgeStore(KnowledgeStore):
         ]
         # BM25's IDF per word: rare words (names, codes) count, common ones barely.
         keyword = (
-            "(SELECT coalesce(sum(t.idf), 0) FROM terms t "
-            "WHERE p.search_vector @@ to_tsquery('simple', quote_literal(t.w)))"
+            f"(SELECT coalesce(sum(t.idf), 0) FROM terms t "
+            f"WHERE p.search_vector @@ to_tsquery('{language}', quote_literal(t.w)))"
             if keywords
             # A backend's keyword score is the candidate's rank score in the keyword arm; 0 outside it.
             else "coalesce((SELECT max(k.arm_score) FROM found_arms k WHERE k.arm = 'keyword' "
@@ -1512,27 +1514,28 @@ EXPAND_PASSAGES_CAP = 3000
 _DF_CAP = 50_000
 
 
-def idf_term_ctes(*, table: str, bank_param: str, query_param: str, n_sql: str) -> list[str]:
+def idf_term_ctes(*, table: str, bank_param: str, query_param: str, n_sql: str, language: str = "simple") -> list[str]:
     """The CTEs that weight a query's plain words by their BM25 IDF in one bank (see the comment in
     ``PostgresKnowledgeStore.search``): ``n`` (rows in the bank, from ``n_sql``), ``df``, ``idf``,
     ``terms`` (the words rare enough to take part, with their IDF) and ``tq`` (them as one OR tsquery,
-    NULL when none is). ``table`` has ``bank_id`` and a 'simple' ``search_vector``. Shared by the
-    knowledge passages and the session turns (engine/sessions/turns.py)."""
+    NULL when none is). ``table`` has ``bank_id`` and a ``search_vector`` written with ``language``
+    (a validated PostgreSQL identifier, default ``simple``). Shared by the knowledge passages and the
+    session turns (engine/sessions/turns.py, which keeps the default)."""
     return [
         f"n AS (SELECT ({n_sql}) AS n)",
         f"""df AS (
             SELECT w.w, df.df
-            FROM (SELECT DISTINCT unnest(tsvector_to_array(to_tsvector('simple', {query_param})))) AS w(w),
+            FROM (SELECT DISTINCT unnest(tsvector_to_array(to_tsvector('{language}', {query_param})))) AS w(w),
               LATERAL (SELECT count(*)::float8 AS df FROM (
                        SELECT 1 FROM {table} x
-                       WHERE x.bank_id = {bank_param} AND x.search_vector @@ to_tsquery('simple', quote_literal(w.w))
+                       WHERE x.bank_id = {bank_param} AND x.search_vector @@ to_tsquery('{language}', quote_literal(w.w))
                        LIMIT {_DF_CAP}) m) df
             WHERE df.df > 0)""",
         "idf AS (SELECT df.w, ln(1 + greatest(n.n - df.df, 0) / (df.df + 0.5) + 0.5 / (df.df + 0.5)) AS idf"
         " FROM df, n)",
         f"terms AS (SELECT w, idf FROM idf WHERE idf >= least({KEYWORD_IDF_SHARE} * (SELECT max(idf) FROM idf), "
         f"{KEYWORD_IDF_FLOOR}))",
-        "tq AS (SELECT to_tsquery('simple', string_agg(quote_literal(w), ' | ')) AS q FROM terms)",
+        f"tq AS (SELECT to_tsquery('{language}', string_agg(quote_literal(w), ' | ')) AS q FROM terms)",
     ]
 
 
