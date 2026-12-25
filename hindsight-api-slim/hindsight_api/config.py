@@ -1064,6 +1064,7 @@ ENV_KB_PDF_PAGE_PIXELS = "HINDSIGHT_API_KB_PDF_PAGE_PIXELS"
 ENV_KB_PDF_TEXT_WEIGHT = "HINDSIGHT_API_KB_PDF_TEXT_WEIGHT"
 ENV_KB_PDF_BANDS = "HINDSIGHT_API_KB_PDF_BANDS"
 ENV_KB_KEYWORD_WEIGHT = "HINDSIGHT_API_KB_KEYWORD_WEIGHT"
+ENV_KB_NATIVE_LANGUAGE = "HINDSIGHT_API_KB_NATIVE_LANGUAGE"
 ENV_KB_TEXT_PASSAGE_TOKENS = "HINDSIGHT_API_KB_TEXT_PASSAGE_TOKENS"
 ENV_KB_INGEST_CHILD_BYTES = "HINDSIGHT_API_KB_INGEST_CHILD_BYTES"
 ENV_KB_INGEST_MEMORY_BUDGET_MB = "HINDSIGHT_API_KB_INGEST_MEMORY_BUDGET_MB"
@@ -2254,6 +2255,9 @@ DEFAULT_KB_PDF_TEXT_WEIGHT = 0.7
 DEFAULT_KB_PDF_BANDS = False
 # Keyword match weight, fused for every query with a word rare enough in the bank (PDF_GEMMA.md: 0.2 best).
 DEFAULT_KB_KEYWORD_WEIGHT = 0.2
+# PostgreSQL text search configuration for knowledge banks on the native text-search backend
+# (to_tsvector/to_tsquery). `simple` keeps the original behavior; set `jiebacfg` with pg_jieba for Chinese.
+DEFAULT_KB_NATIVE_LANGUAGE = "simple"
 # Structure-aware passages. 128 was best on LegalBench-RAG at a fixed budget of returned text (CHUNKING.md);
 # 256 beat it on every benchmark launch uses (EmbeddingGemma 2): SciFact 83.7 -> 84.2 nDCG@10,
 # EnterpriseRAG search 66.1 -> 67.6 (recall@10 77.1 -> 81.5), with half the passages. 512 led on
@@ -4709,6 +4713,8 @@ class HindsightConfig:
     kb_pdf_text_weight: float = DEFAULT_KB_PDF_TEXT_WEIGHT
     kb_pdf_bands: bool = DEFAULT_KB_PDF_BANDS
     kb_keyword_weight: float = DEFAULT_KB_KEYWORD_WEIGHT
+    # Only used when text_search_extension is "native": regconfig for KB search_vector writes and keyword queries.
+    kb_native_language: str = DEFAULT_KB_NATIVE_LANGUAGE
     kb_text_passage_tokens: int = DEFAULT_KB_TEXT_PASSAGE_TOKENS
     kb_ingest_child_bytes: int = DEFAULT_KB_INGEST_CHILD_BYTES
     kb_ingest_memory_budget_mb: int = DEFAULT_KB_INGEST_MEMORY_BUDGET_MB
@@ -5133,6 +5139,15 @@ class HindsightConfig:
                 f"{self.text_search_extension_native_language!r}. Must be a valid PostgreSQL identifier "
                 f"(letters, digits, underscores; not starting with a digit). Examples: 'english', "
                 f"'french', 'simple', 'zhparser'."
+            )
+
+        # Validate kb_native_language as a PG identifier, same rule as above: it is
+        # embedded directly into raw SQL.
+        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", self.kb_native_language):
+            raise ValueError(
+                f"Invalid {ENV_KB_NATIVE_LANGUAGE}: {self.kb_native_language!r}. "
+                f"Must be a valid PostgreSQL identifier (letters, digits, underscores; not starting "
+                f"with a digit). Examples: 'simple', 'jiebacfg'."
             )
 
         # Validate text_search_extension_pg_search_function_schema as a PG identifier.
@@ -6324,6 +6339,7 @@ class HindsightConfig:
             ),
             kb_pdf_page_pixels=int(os.getenv(ENV_KB_PDF_PAGE_PIXELS, str(DEFAULT_KB_PDF_PAGE_PIXELS))),
             kb_keyword_weight=float(os.getenv(ENV_KB_KEYWORD_WEIGHT, str(DEFAULT_KB_KEYWORD_WEIGHT))),
+            kb_native_language=os.getenv(ENV_KB_NATIVE_LANGUAGE, DEFAULT_KB_NATIVE_LANGUAGE).lower(),
             kb_pdf_bands=os.getenv(ENV_KB_PDF_BANDS, str(DEFAULT_KB_PDF_BANDS)).lower() == "true",
             kb_pdf_text_weight=float(os.getenv(ENV_KB_PDF_TEXT_WEIGHT, str(DEFAULT_KB_PDF_TEXT_WEIGHT))),
             kb_text_passage_tokens=int(os.getenv(ENV_KB_TEXT_PASSAGE_TOKENS, str(DEFAULT_KB_TEXT_PASSAGE_TOKENS))),
